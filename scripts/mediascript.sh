@@ -58,6 +58,15 @@ mkdir -p "$IMAGES_DIR" "$OUTPUT_DIR"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mediascript.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+# Node helper for fused, deferred video filter pipelines (scripts/vegaswave.mjs).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VEGASWAVE_HELPER="${MEDIASCRIPT_VEGASWAVE_PATH:-$SCRIPT_DIR/vegaswave.mjs}"
+NODE_BIN="${MEDIASCRIPT_NODE_BIN:-node}"
+DEFER_AVAILABLE=0
+if [[ -f "$VEGASWAVE_HELPER" ]] && command -v "$NODE_BIN" >/dev/null 2>&1; then
+  DEFER_AVAILABLE=1
+fi
+
 # Per-frame effects run concurrently. Keep the default conservative because
 # each ImageMagick worker can use substantial memory; override with JOBS=1..32.
 if [[ -n "${MEDIASCRIPT_JOBS:-}" ]]; then
@@ -86,6 +95,10 @@ declare -A MEDIA_REPEAT_COUNT
 declare -A MEDIA_REPEAT_DURATION
 declare -A MEDIA_AUDIO
 declare -A MEDIA_REPLACE   # "<longest 0|1> <noloop 0|1>"
+declare -A MEDIA_DEFERRED     # queued deferred pixel op specs per video/gif MEDIA_KEY
+declare -A MEDIA_DEFERRED_W   # on-disk frame width before the deferred queue began
+declare -A MEDIA_DEFERRED_H   # on-disk frame height before the deferred queue began
+DEFER_OP_SEQ=0
 
 # ---------- Helpers ----------
 
@@ -435,7 +448,9 @@ cmd_audioputmix() {
 # Apply pending repeat / repeatduration / audio replacement or mixing to the real frames and audio,
 # so that reverse, seesaw and wiggle act on exactly what would have been rendered.
 bake_timeline() {
-  local key="$1" kind="${MEDIA_KIND[$1]}" length="" longest=0 noloop=0 replaced=0
+  local key="$1"
+  materialize_deferred "$key"
+  local kind="${MEDIA_KIND[$key]}" length="" longest=0 noloop=0 replaced=0
   if [[ -n "${MEDIA_REPLACE[$key]+x}" ]]; then
     replaced=1; read -r longest noloop <<< "${MEDIA_REPLACE[$key]}"
   fi
@@ -482,6 +497,130 @@ set_frames() {
   MEDIA_FRAMES_DIR["$key"]="$dir"; MEDIA_FRAME_COUNT["$key"]="$count"
   MEDIA_LAYER["$key"]="$dir/frame_000001.png"
   sync_svg_from_layer "$key"
+}
+
+# True when a video/gif key can queue pixel effects into a single fused pipeline.
+defer_ready() {
+  local key="$1"
+  (( DEFER_AVAILABLE )) || return 1
+  local kind="${MEDIA_KIND[$key]:-image}"
+  [[ "$kind" == video || "$kind" == gif ]] || return 1
+  [[ -n "${MEDIA_LAYER[$key]+x}" && -s "${MEDIA_LAYER[$key]}" ]] || return 1
+  [[ -n "${MEDIA_FRAMES_DIR[$key]:-}" && -d "${MEDIA_FRAMES_DIR[$key]}" ]] || return 1
+  return 0
+}
+
+queue_ff() {
+  local key="$1" filter="$2" new_w="$3" new_h="$4"
+  local line=$'ff\t'"${new_w}"$'\t'"${new_h}"$'\t'"${filter}"
+  if [[ -z "${MEDIA_DEFERRED[$key]:-}" ]]; then
+    MEDIA_DEFERRED_W["$key"]="${MEDIA_W[$key]}"
+    MEDIA_DEFERRED_H["$key"]="${MEDIA_H[$key]}"
+    MEDIA_DEFERRED["$key"]="$line"
+  else
+    MEDIA_DEFERRED["$key"]+=$'\n'"$line"
+  fi
+  MEDIA_W["$key"]="$new_w"
+  MEDIA_H["$key"]="$new_h"
+}
+
+queue_vw() {
+  local key="$1"; shift
+  local line=$'vw' p
+  for p in "$@"; do line+=$'\t'"$p"; done
+  if [[ -z "${MEDIA_DEFERRED[$key]:-}" ]]; then
+    MEDIA_DEFERRED_W["$key"]="${MEDIA_W[$key]}"
+    MEDIA_DEFERRED_H["$key"]="${MEDIA_H[$key]}"
+    MEDIA_DEFERRED["$key"]="$line"
+  else
+    MEDIA_DEFERRED["$key"]+=$'\n'"$line"
+  fi
+}
+
+# Apply queued deferred ops for $1 to real PNG frames in one streamed pipeline.
+materialize_deferred() {
+  local key="$1"
+  [[ -n "${MEDIA_DEFERRED[$key]:-}" ]] || {
+    unset 'MEDIA_DEFERRED[$key]' 'MEDIA_DEFERRED_W[$key]' 'MEDIA_DEFERRED_H[$key]'
+    return 0
+  }
+  local in_dir="${MEDIA_FRAMES_DIR[$key]}" count="${MEDIA_FRAME_COUNT[$key]}" fps="${MEDIA_FPS[$key]:-25}"
+  local out_dir spec produced other in_use
+  out_dir="$(mktemp -d "$TMP_DIR/${key}_defer.XXXXXX")"
+  spec="$TMP_DIR/${key}_defer_${RANDOM}${RANDOM}.spec"
+  {
+    printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+      "$in_dir" "$out_dir" "$fps" "$count" \
+      "${MEDIA_DEFERRED_W[$key]:-${MEDIA_W[$key]}}" "${MEDIA_DEFERRED_H[$key]:-${MEDIA_H[$key]}}"
+    printf '%s\n' "${MEDIA_DEFERRED[$key]}"
+  } > "$spec"
+
+  if ! "$NODE_BIN" "$VEGASWAVE_HELPER" "$spec"; then
+    rm -rf -- "$out_dir" "$spec"
+    echo "Error: deferred video pipeline failed for '$key'." >&2
+    exit 1
+  fi
+  produced="$(find "$out_dir" -maxdepth 1 -type f -name 'frame_*.png' | wc -l | tr -d ' ')"
+  if (( produced != count )); then
+    echo "Error: deferred video pipeline produced $produced frames, expected $count for '$key'." >&2
+    exit 1
+  fi
+
+  unset 'MEDIA_DEFERRED[$key]' 'MEDIA_DEFERRED_W[$key]' 'MEDIA_DEFERRED_H[$key]'
+  rm -f -- "$spec"
+  set_frames "$key" "$out_dir" "$count"
+
+  if [[ -n "$in_dir" && "$in_dir" != "$out_dir" ]]; then
+    in_use=0
+    for other in "${!MEDIA_FRAMES_DIR[@]}"; do
+      [[ "${MEDIA_FRAMES_DIR[$other]}" == "$in_dir" ]] && { in_use=1; break; }
+    done
+    (( in_use )) || rm -rf -- "$in_dir"
+  fi
+}
+
+flush_all_deferred() {
+  local k
+  for k in "${!MEDIA_DEFERRED[@]}"; do
+    materialize_deferred "$k"
+  done
+}
+
+is_deferrable_cmd() {
+  case "$1" in
+    haah|mirrorleft|waaw|mirrorright|woow|mirrortop|hooh|mirrorbottom|swaprgba|hueshiftccs|flop|flip|invert|vegaswave)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Materialize pending deferred work on any media referenced by a non-deferrable command,
+# so downstream commands always observe pixels as if every prior effect already ran.
+flush_deferred_for_command() {
+  local cmd="$1"; shift
+  if is_deferrable_cmd "$cmd"; then return 0; fi
+  case "$cmd" in
+    audioputreplace|audioputmix|audiopitch|multipitch|repeat|repeatduration|get|function|convert)
+      return 0 ;;
+  esac
+  local skip_key="" k arg val
+  case "$cmd" in
+    load)     skip_key="${2:-}" ;;
+    create)   skip_key="${1:-}" ;;
+    copy|clone) skip_key="${2:-}" ;;
+  esac
+  for k in "${!MEDIA_DEFERRED[@]}"; do
+    [[ -n "${MEDIA_DEFERRED[$k]:-}" ]] || continue
+    [[ -z "$skip_key" || "$k" != "$skip_key" ]] || continue
+    for arg in "$@"; do
+      val="$arg"
+      [[ "$arg" == *=* ]] && val="${arg#*=}"
+      if [[ "$arg" == "$k" || "$val" == "$k" ]]; then
+        materialize_deferred "$k"
+        break
+      fi
+    done
+  done
 }
 
 # Write the frames of $1 in reverse order into directory $2, numbered after $3.
@@ -1304,7 +1443,8 @@ cmd_load() {
   local key="${2:?load requires MEDIA_KEY}"
   local raw_path; raw_path="$(mktemp "$TMP_DIR/${key}_source.XXXXXX")"
   fetch_image_source "$url_or_path" "$raw_path"
-  unset 'MEDIA_REPLACE[$key]' 'MEDIA_AUDIO[$key]' 'MEDIA_SOURCE[$key]' 'MEDIA_LAYER[$key]' 'MEDIA_TAG[$key]' 'MEDIA_REPEAT_COUNT[$key]' 'MEDIA_REPEAT_DURATION[$key]'
+  unset 'MEDIA_REPLACE[$key]' 'MEDIA_AUDIO[$key]' 'MEDIA_SOURCE[$key]' 'MEDIA_LAYER[$key]' 'MEDIA_TAG[$key]' 'MEDIA_REPEAT_COUNT[$key]' 'MEDIA_REPEAT_DURATION[$key]' \
+    'MEDIA_DEFERRED[$key]' 'MEDIA_DEFERRED_W[$key]' 'MEDIA_DEFERRED_H[$key]'
   if is_audio_only "$raw_path"; then
     MEDIA_KIND["$key"]="audio"; MEDIA_SOURCE["$key"]="$raw_path"
     MEDIA_SVG["$key"]=""; MEDIA_W["$key"]=0; MEDIA_H["$key"]=0
@@ -1350,7 +1490,7 @@ cmd_load() {
     # Convert VFR inputs to a predictable CFR frame sequence so frame effects,
     # overlays, and final audio/video duration stay in sync.
     # FFmpeg 7+ removed -vsync; -fps_mode replaces it (available since 5.1).
-    ffmpeg -nostdin -hide_banner -loglevel error -y -i "$raw_path" -map 0:v:0 -vf "fps=${fps}" -fps_mode cfr -start_number 1 "$frames/frame_%06d.png"
+    ffmpeg -nostdin -hide_banner -loglevel error -y -i "$raw_path" -map 0:v:0 -vf "fps=${fps}" -fps_mode cfr -start_number 1 -compression_level 1 -pred none "$frames/frame_%06d.png"
     local count
     count="$(find "$frames" -maxdepth 1 -type f -name 'frame_*.png' | wc -l | tr -d ' ')"
     (( count > 0 )) || { echo "Error: no frames could be extracted from '$url_or_path'." >&2; exit 1; }
@@ -1402,7 +1542,8 @@ cmd_create() {
   MEDIA_W["$key"]="$w"
   MEDIA_H["$key"]="$h"
   MEDIA_KIND["$key"]="image"
-  unset 'MEDIA_REPLACE[$key]' 'MEDIA_AUDIO[$key]' 'MEDIA_SOURCE[$key]'
+  unset 'MEDIA_REPLACE[$key]' 'MEDIA_AUDIO[$key]' 'MEDIA_SOURCE[$key]' \
+    'MEDIA_DEFERRED[$key]' 'MEDIA_DEFERRED_W[$key]' 'MEDIA_DEFERRED_H[$key]'
   write_solid_svg "$key" "$w" "$h" "$r" "$g" "$b" "$a"
   write_solid_layer "$key" "$w" "$h" "$r" "$g" "$b" "$a"
 }
@@ -1467,11 +1608,13 @@ cmd_copy() {
   local dst_key="${2:?copy requires NEW_MEDIA_KEY}"
 
   [[ -n "${MEDIA_SVG[$src_key]+x}" ]] || { echo "Error: unknown MEDIA_KEY '$src_key'" >&2; exit 1; }
+  materialize_deferred "$src_key"
 
   MEDIA_W["$dst_key"]="${MEDIA_W[$src_key]}"
   MEDIA_H["$dst_key"]="${MEDIA_H[$src_key]}"
   MEDIA_KIND["$dst_key"]="${MEDIA_KIND[$src_key]:-image}"
-  unset 'MEDIA_REPLACE[$dst_key]' 'MEDIA_AUDIO[$dst_key]' 'MEDIA_SOURCE[$dst_key]' 'MEDIA_REPEAT_COUNT[$dst_key]' 'MEDIA_REPEAT_DURATION[$dst_key]'
+  unset 'MEDIA_REPLACE[$dst_key]' 'MEDIA_AUDIO[$dst_key]' 'MEDIA_SOURCE[$dst_key]' 'MEDIA_REPEAT_COUNT[$dst_key]' 'MEDIA_REPEAT_DURATION[$dst_key]' \
+    'MEDIA_DEFERRED[$dst_key]' 'MEDIA_DEFERRED_W[$dst_key]' 'MEDIA_DEFERRED_H[$dst_key]'
   [[ -z "${MEDIA_REPLACE[$src_key]+x}" ]] || MEDIA_REPLACE["$dst_key"]="${MEDIA_REPLACE[$src_key]}"
   [[ -z "${MEDIA_AUDIO[$src_key]+x}" ]] || MEDIA_AUDIO["$dst_key"]="${MEDIA_AUDIO[$src_key]}"
   if [[ "${MEDIA_KIND[$src_key]:-image}" == audio ]]; then
@@ -1972,6 +2115,36 @@ cmd_mirror() {
   local frames="${MEDIA_FRAMES_DIR[$key]:-}" count="${MEDIA_FRAME_COUNT[$key]:-1}"
   local i frame out dims
   if [[ "${MEDIA_KIND[$key]:-image}" == video || "${MEDIA_KIND[$key]:-image}" == gif ]]; then
+    if defer_ready "$key"; then
+      local w="${MEDIA_W[$key]}" h="${MEDIA_H[$key]}" wc hc mw mh graph
+      DEFER_OP_SEQ=$((DEFER_OP_SEQ + 1))
+      local idx="$DEFER_OP_SEQ"
+      case "$direction" in
+        left)
+          wc=$(( (w * percentage + 50) / 100 )); (( wc >= 1 )) || wc=1
+          mw=$((2 * wc)); mh="$h"
+          graph="crop=${wc}:${h}:0:0,split[m${idx}a][m${idx}b];[m${idx}b]hflip[m${idx}bf];[m${idx}a][m${idx}bf]hstack=inputs=2"
+          ;;
+        right)
+          wc=$(( (w * percentage + 50) / 100 )); (( wc >= 1 )) || wc=1
+          mw=$((2 * wc)); mh="$h"
+          graph="crop=${wc}:${h}:$((w - wc)):0,split[m${idx}a][m${idx}b];[m${idx}a]hflip[m${idx}af];[m${idx}af][m${idx}b]hstack=inputs=2"
+          ;;
+        top)
+          hc=$(( (h * percentage + 50) / 100 )); (( hc >= 1 )) || hc=1
+          mw="$w"; mh=$((2 * hc))
+          graph="crop=${w}:${hc}:0:0,split[m${idx}a][m${idx}b];[m${idx}b]vflip[m${idx}bf];[m${idx}a][m${idx}bf]vstack=inputs=2"
+          ;;
+        bottom)
+          hc=$(( (h * percentage + 50) / 100 )); (( hc >= 1 )) || hc=1
+          mw="$w"; mh=$((2 * hc))
+          graph="crop=${w}:${hc}:0:$((h - hc)),split[m${idx}a][m${idx}b];[m${idx}a]vflip[m${idx}af];[m${idx}af][m${idx}b]vstack=inputs=2"
+          ;;
+      esac
+      queue_ff "$key" "$graph" "$mw" "$mh"
+      return 0
+    fi
+    materialize_deferred "$key"
     local -a pids=()
     for ((i=1; i<=count; i++)); do
       printf -v frame '%s/frame_%06d.png' "$frames" "$i"
@@ -2281,6 +2454,34 @@ cmd_hueshiftccs() {
     echo "Error: OFFSET must be from -255 to 255 levels (got '$offset')." >&2; exit 1;
   }
 
+  if defer_ready "$key"; then
+    local chain="" expr
+    if LC_ALL=C awk -v h="$hue" -v s="$saturation" 'BEGIN { exit !(h % 360 != 0 || s != 1) }'; then
+      chain="format=yuva444p,hue=h=${hue}:s=${saturation},format=rgba"
+    fi
+    if LC_ALL=C awk -v g="$gamma" -v n="$gain" -v o="$offset" 'BEGIN { exit !(g != 1 || n != 1 || o != 0) }'; then
+      expr="$(LC_ALL=C awk -v g="$gamma" -v n="$gain" -v o="$offset" 'BEGIN {
+        inv = (g == 1) ? "val*257" : sprintf("floor(pow(val*257/65535,%.17g)*65535+0.5)", 1/g)
+        opct = sprintf("%.6f", o * 100 / 255) + 0
+        oq16 = opct * 655.35
+        # Match IM Q16 per-operation clamping/rounding followed by 8-bit quantization.
+        printf "floor(floor(clip(clip((%s)*%s,0,65535)+(%.6f),0,65535)+0.5)/257+0.5)", inv, n, oq16
+      }')"
+      local lut="lutrgb=r='${expr}':g='${expr}':b='${expr}'"
+      [[ -z "$chain" ]] || chain+=","
+      chain+="$lut"
+    fi
+    if [[ -n "$chain" ]]; then
+      queue_ff "$key" "$chain" "${MEDIA_W[$key]}" "${MEDIA_H[$key]}"
+      return 0
+    fi
+    # Identity hueshiftccs still validates the target like the original path.
+    [[ -n "${MEDIA_LAYER[$key]+x}" && -s "${MEDIA_LAYER[$key]}" ]] || {
+      echo "Error: unknown or empty MEDIA_KEY '$key'." >&2; exit 1
+    }
+    return 0
+  fi
+
   # Hue and saturation share one YUV chroma pass so colors are not converted twice.
   if LC_ALL=C awk -v h="$hue" -v s="$saturation" 'BEGIN { exit !(h % 360 != 0 || s != 1) }'; then
     hue_rotate "$key" "$hue" "$saturation"
@@ -2442,6 +2643,10 @@ cmd_vegaswave() {
     printf -v "$var" '%s' "$value"
   done
   # The X wave displaces horizontally as a function of row; the Y wave displaces vertically as a function of column.
+  if defer_ready "$key"; then
+    queue_vw "$key" "$xs" "$xf" "$xi" "$xp" "$ys" "$yf" "$yi" "$yp"
+    return 0
+  fi
   apply_timed_fx "$key" vegaswave "$xs" "$xf" "$xi" "$xp" "$ys" "$yf" "$yi" "$yp"
 }
 
@@ -2560,6 +2765,31 @@ cmd_swaprgba() {
     esac
   done
   args+=(-delete 0 -channel RGBA -combine)
+  if defer_ready "$key"; then
+    local coeffs="" ch names=(r g b a) k_idx=0
+    # Explicit coefficient order matching colorchannelmixer's rr..aa options.
+    local -a keys=(rr rg rb ra gr gg gb ga br bg bb ba ar ag ab aa)
+    for (( i = 0; i < 4; i++ )); do
+      ch="${channels:i:1}"
+      for (( k_idx = 0; k_idx < 4; k_idx++ )); do
+        [[ -z "$coeffs" ]] || coeffs+=":"
+        if [[ "$ch" == "${names[$k_idx]}" ]]; then
+          coeffs+="${keys[i*4 + k_idx]}=1"
+        else
+          coeffs+="${keys[i*4 + k_idx]}=0"
+        fi
+      done
+    done
+    local graph="format=rgba,colorchannelmixer=${coeffs}"
+    local lr="val" lg="val" lb="val" need_lutrgb=0
+    [[ "${channels:0:1}" != 1 ]] || { lr=255; need_lutrgb=1; }
+    [[ "${channels:1:1}" != 1 ]] || { lg=255; need_lutrgb=1; }
+    [[ "${channels:2:1}" != 1 ]] || { lb=255; need_lutrgb=1; }
+    (( need_lutrgb )) && graph+=",lutrgb=r='${lr}':g='${lg}':b='${lb}'"
+    [[ "${channels:3:1}" != 1 ]] || graph+=",lut=a='255'"
+    queue_ff "$key" "$graph" "${MEDIA_W[$key]}" "${MEDIA_H[$key]}"
+    return 0
+  fi
   apply_im_effect "$key" "${args[@]}"
 }
 
@@ -2586,6 +2816,7 @@ cmd_convert() {
   dir="$(mktemp -d "$TMP_DIR/convert.XXXXXX")"
   out="$(OUTPUT_DIR="$dir"; MEDIA_TAG["$key"]=c; render_audio "$key" "$ext")"
   unset 'MEDIA_AUDIO[$key]' 'MEDIA_REPLACE[$key]' 'MEDIA_REPEAT_COUNT[$key]' 'MEDIA_REPEAT_DURATION[$key]' 'MEDIA_LAYER[$key]' 'MEDIA_FRAMES_DIR[$key]'
+  unset 'MEDIA_DEFERRED[$key]' 'MEDIA_DEFERRED_W[$key]' 'MEDIA_DEFERRED_H[$key]'
   MEDIA_KIND["$key"]=audio; MEDIA_SOURCE["$key"]="$out"
   MEDIA_SVG["$key"]=""; MEDIA_W["$key"]=0; MEDIA_H["$key"]=0
 }
@@ -2776,16 +3007,28 @@ cmd_tvsimulator() {
 
 cmd_invert() {
   local key="${1:?invert requires MEDIA_KEY}"
+  if defer_ready "$key"; then
+    queue_ff "$key" "lutrgb=r='255-val':g='255-val':b='255-val'" "${MEDIA_W[$key]}" "${MEDIA_H[$key]}"
+    return 0
+  fi
   apply_im_effect "$key" -alpha set -channel RGB -negate +channel
 }
 
 cmd_flop() {
   local key="${1:?flop requires MEDIA_KEY}"
+  if defer_ready "$key"; then
+    queue_ff "$key" "hflip" "${MEDIA_W[$key]}" "${MEDIA_H[$key]}"
+    return 0
+  fi
   apply_im_effect "$key" -flop
 }
 
 cmd_flip() {
   local key="${1:?flip requires MEDIA_KEY}"
+  if defer_ready "$key"; then
+    queue_ff "$key" "vflip" "${MEDIA_W[$key]}" "${MEDIA_H[$key]}"
+    return 0
+  fi
   apply_im_effect "$key" -flip
 }
 
@@ -3208,7 +3451,8 @@ drop_new_keys() {
     (( keep )) && continue
     unset 'MEDIA_W[$k]' 'MEDIA_H[$k]' 'MEDIA_SVG[$k]' 'MEDIA_TAG[$k]' 'MEDIA_LAYER[$k]' 'MEDIA_KIND[$k]' \
       'MEDIA_FRAMES_DIR[$k]' 'MEDIA_FRAME_COUNT[$k]' 'MEDIA_FPS[$k]' 'MEDIA_SOURCE[$k]' 'MEDIA_DURATION[$k]' \
-      'MEDIA_REPEAT_COUNT[$k]' 'MEDIA_REPEAT_DURATION[$k]' 'MEDIA_AUDIO[$k]' 'MEDIA_REPLACE[$k]'
+      'MEDIA_REPEAT_COUNT[$k]' 'MEDIA_REPEAT_DURATION[$k]' 'MEDIA_AUDIO[$k]' 'MEDIA_REPLACE[$k]' \
+      'MEDIA_DEFERRED[$k]' 'MEDIA_DEFERRED_W[$k]' 'MEDIA_DEFERRED_H[$k]'
   done
 }
 
@@ -3537,15 +3781,16 @@ run_line() {
   # Commands that carry code keep the rest of their line raw.
   local first="${line%%[[:space:]]*}"
   case "${first,,}" in
-    foreachframe) cmd_foreachframe "$line"; return 0 ;;
-    dobetween)    cmd_dobetween "$line"; return 0 ;;
-    reexport)     cmd_reexport "$line"; return 0 ;;
+    foreachframe) flush_all_deferred; cmd_foreachframe "$line"; return 0 ;;
+    dobetween)    flush_all_deferred; cmd_dobetween "$line"; return 0 ;;
+    reexport)     flush_all_deferred; cmd_reexport "$line"; return 0 ;;
     if)           cmd_if "$line"; return 0 ;;
     function)     cmd_function "$line"; return 0 ;;
     call)         cmd_call "$line"; return 0 ;;
   esac
   tokenize_command_line "$line"
   [[ ${#PARSED_ARGS[@]} -gt 0 ]] || return 0
+  flush_deferred_for_command "${PARSED_ARGS[0],,}" "${PARSED_ARGS[@]:1}"
   if (( LOOP_DEPTH )); then
     [[ "${first,,}" != render ]] || { echo "Error: you cannot render from inside a loop." >&2; exit 1; }
     local used

@@ -5,6 +5,7 @@ import path from "node:path"
 import { prefetchSources } from "./prefetch"
 
 const SCRIPT_PATH = path.join(process.cwd(), "scripts", "mediascript.sh")
+const VEGASWAVE_HELPER_PATH = path.join(process.cwd(), "scripts", "vegaswave.mjs")
 // Kept just under the route's maxDuration (300s) so the error reaches the client before the function is killed.
 const TIMEOUT_MS = 285_000
 const MAX_OUTPUT_CHARS = 10 * 1024 * 1024
@@ -66,6 +67,15 @@ function runBash(script: string, workDir: string): Promise<{ stdout: string; std
         MEDIASCRIPT_OUTPUT_PATH: path.join(workDir, "output"),
         MEDIASCRIPT_REMOTE_ONLY: "1",
         MEDIASCRIPT_PREFETCH_DIR: path.join(workDir, "prefetch"),
+        MEDIASCRIPT_NODE_BIN: process.execPath,
+        MEDIASCRIPT_VEGASWAVE_PATH: VEGASWAVE_HELPER_PATH,
+        ...(process.env.MEDIASCRIPT_JOBS ? { MEDIASCRIPT_JOBS: process.env.MEDIASCRIPT_JOBS } : {}),
+        ...(process.env.MEDIASCRIPT_X264_PRESET
+          ? { MEDIASCRIPT_X264_PRESET: process.env.MEDIASCRIPT_X264_PRESET }
+          : {}),
+        ...(process.env.MEDIASCRIPT_VP9_CPU_USED
+          ? { MEDIASCRIPT_VP9_CPU_USED: process.env.MEDIASCRIPT_VP9_CPU_USED }
+          : {}),
         NODE_ENV: process.env.NODE_ENV,
       },
     })

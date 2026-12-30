@@ -10,6 +10,11 @@ const nextConfig = {
   images: {
     unoptimized: true,
   },
+  async rewrites() {
+    return {
+      beforeFiles: [{ source: "/", destination: "/docs.txt" }],
+    }
+  },
 }
 
 export default nextConfig

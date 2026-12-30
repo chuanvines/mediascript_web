@@ -29,6 +29,18 @@ render formats:
   audio   mp3 aac wav ogg flac
 
 base64url (- and _) is accepted too.
+
+render logs:
+append ?log to get the raw render log as text instead of the media:
+${origin}/${example}?log
+
+  image/png: 1024x1024, 4 KB, took 0.3 seconds
+  image/gif: 512x512, 10 frames, 1.00s long, 10 fps, 32 KB, took 1 second
+  video/mp4: 640x360, 90 frames, 3.00s long, 30 fps, with audio, 412 KB, took 4.2 seconds
+  audio/mpeg: 2.50s long, 44100 Hz, stereo, 40 KB, took 0.8 seconds
+
+every rendered file also carries the same line in its X-Render-Log
+response header and in the server logs.
 `
 
   return new Response(body, { headers: { "Content-Type": "text/plain; charset=utf-8" } })

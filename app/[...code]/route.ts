@@ -19,21 +19,27 @@ function redirectTo(url: string) {
   })
 }
 
-export async function GET(_request: Request, { params }: { params: Promise<{ code: string[] }> }) {
+export async function GET(request: Request, { params }: { params: Promise<{ code: string[] }> }) {
   const { code } = await params
+  const searchParams = new URL(request.url).searchParams
+  const wantsLog = searchParams.has("log") || searchParams.has("logs")
   try {
     const script = decodeScript(code)
     const useBlob = isBlobConfigured()
 
-    if (useBlob) {
+    if (useBlob && !wantsLog) {
       const cached = await findCachedVideo(script).catch((error) => {
         console.error("[mediascript] blob cache lookup failed", error)
         return null
       })
-      if (cached) return redirectTo(cached)
+      if (cached) {
+        console.log(`[mediascript] served cached video ${cached}`)
+        return redirectTo(cached)
+      }
     }
 
     const result = await runMediaScript(script)
+    if (wantsLog) return textResponse(result.log)
     if (result.kind === "text") return textResponse(result.text)
 
     if (useBlob && isVideoType(result.contentType)) {
@@ -49,6 +55,7 @@ export async function GET(_request: Request, { params }: { params: Promise<{ cod
         "Content-Type": result.contentType,
         "Content-Disposition": `inline; filename="${result.filename}"`,
         "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Render-Log": result.log,
       },
     })
   } catch (error) {

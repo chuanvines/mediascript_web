@@ -106,11 +106,120 @@ function runBash(script: string, workDir: string): Promise<{ stdout: string; std
   })
 }
 
+type ProbeStream = {
+  codec_type?: string
+  width?: number
+  height?: number
+  nb_read_packets?: string
+  sample_rate?: string
+  channels?: number
+}
+
+type MediaProbe = {
+  width?: number
+  height?: number
+  frames?: number
+  duration?: number
+  hasVideo: boolean
+  hasAudio: boolean
+  sampleRate?: number
+  channels?: number
+}
+
+function probeMedia(filePath: string): Promise<MediaProbe | null> {
+  return new Promise((resolve) => {
+    const child = spawn(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-count_packets",
+        "-show_entries",
+        "stream=codec_type,width,height,nb_read_packets,sample_rate,channels:format=duration",
+        "-of",
+        "json",
+        filePath,
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    )
+    let out = ""
+    child.stdout.on("data", (chunk: Buffer) => (out += chunk.toString("utf8")))
+    const timer = setTimeout(() => child.kill("SIGKILL"), 10_000)
+    child.on("error", () => {
+      clearTimeout(timer)
+      resolve(null)
+    })
+    child.on("close", (code) => {
+      clearTimeout(timer)
+      if (code !== 0) return resolve(null)
+      try {
+        const data = JSON.parse(out) as { streams?: ProbeStream[]; format?: { duration?: string } }
+        const streams = data.streams ?? []
+        const video = streams.find((s) => s.codec_type === "video")
+        const audio = streams.find((s) => s.codec_type === "audio")
+        const duration = Number(data.format?.duration)
+        resolve({
+          width: video?.width,
+          height: video?.height,
+          frames: video?.nb_read_packets ? Number(video.nb_read_packets) : undefined,
+          duration: Number.isFinite(duration) && duration > 0 ? duration : undefined,
+          hasVideo: Boolean(video),
+          hasAudio: Boolean(audio),
+          sampleRate: audio?.sample_rate ? Number(audio.sample_rate) : undefined,
+          channels: audio?.channels,
+        })
+      } catch {
+        resolve(null)
+      }
+    })
+  })
+}
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function formatSeconds(seconds: number) {
+  const rounded = seconds < 10 ? Math.round(seconds * 10) / 10 : Math.round(seconds)
+  return `${rounded} ${rounded === 1 ? "second" : "seconds"}`
+}
+
+function describeRender(contentType: string, size: number, elapsedMs: number, probe: MediaProbe | null) {
+  const parts: string[] = []
+  const isAudioOnly = contentType.startsWith("audio/")
+  const isAnimated = contentType === "image/gif" || contentType.startsWith("video/")
+
+  if (probe?.hasVideo && probe.width && probe.height && !isAudioOnly) {
+    parts.push(`${probe.width}x${probe.height}`)
+  }
+  if (isAnimated && probe?.frames) {
+    parts.push(`${probe.frames} ${probe.frames === 1 ? "frame" : "frames"}`)
+  }
+  if ((isAnimated || isAudioOnly) && probe?.duration) {
+    parts.push(`${probe.duration.toFixed(2)}s long`)
+  }
+  if (isAnimated && probe?.frames && probe.duration) {
+    parts.push(`${Math.round((probe.frames / probe.duration) * 10) / 10} fps`)
+  }
+  if (isAudioOnly) {
+    if (probe?.sampleRate) parts.push(`${probe.sampleRate} Hz`)
+    if (probe?.channels) parts.push(probe.channels === 1 ? "mono" : probe.channels === 2 ? "stereo" : `${probe.channels} channels`)
+  } else if (contentType.startsWith("video/")) {
+    parts.push(probe?.hasAudio ? "with audio" : "no audio")
+  }
+  parts.push(formatBytes(size))
+  parts.push(`took ${formatSeconds(elapsedMs / 1000)}`)
+  return `${contentType}: ${parts.join(", ")}`
+}
+
 export async function runMediaScript(script: string) {
   if (activeRuns >= MAX_CONCURRENT_RUNS) {
     throw new MediaScriptError("Error: too many scripts running, try again shortly", 429)
   }
   activeRuns++
+  const startedAt = performance.now()
   const workDir = await mkdtemp(path.join(tmpdir(), "mediascript-run-"))
   try {
     const { stdout } = await runBash(script, workDir)
@@ -122,18 +231,33 @@ export async function runMediaScript(script: string) {
       .at(-1)
 
     if (!rendered) {
-      return { kind: "text" as const, text: stdout.trim() || "Script finished without rendering anything." }
+      const text = stdout.trim() || "Script finished without rendering anything."
+      const log = `text/plain: ${formatBytes(Buffer.byteLength(text))}, took ${formatSeconds((performance.now() - startedAt) / 1000)}`
+      console.log(`[mediascript] render finished ${log}`)
+      return { kind: "text" as const, text, log }
     }
     const fileStat = await stat(rendered)
     if (!fileStat.isFile()) throw new MediaScriptError("Error: rendered output is missing", 500)
 
     const ext = path.extname(rendered).slice(1).toLowerCase()
+    const contentType = MIME_BY_EXT[ext] ?? "application/octet-stream"
+    const body = await readFile(rendered)
+    const elapsedMs = performance.now() - startedAt
+    const probe = contentType === "image/svg+xml" ? null : await probeMedia(rendered)
+    const log = describeRender(contentType, fileStat.size, elapsedMs, probe)
+    console.log(`[mediascript] render finished ${log}`)
     return {
       kind: "file" as const,
-      body: await readFile(rendered),
-      contentType: MIME_BY_EXT[ext] ?? "application/octet-stream",
+      body,
+      contentType,
       filename: `output.${ext}`,
+      log,
     }
+  } catch (error) {
+    const elapsed = formatSeconds((performance.now() - startedAt) / 1000)
+    const reason = error instanceof Error ? error.message.split("\n")[0] : String(error)
+    console.log(`[mediascript] render failed after ${elapsed}: ${reason}`)
+    throw error
   } finally {
     activeRuns--
     await rm(workDir, { recursive: true, force: true })

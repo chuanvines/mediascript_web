@@ -294,26 +294,69 @@ function pngOutputArgs(outDir, count) {
     '-fps_mode', 'passthrough',
     '-start_number', '1',
     '-compression_level', '1',
-    '-pred', 'none',
+    '-pred', 'paeth',
     path.join(outDir, 'frame_%06d.png'),
   ]
+}
+
+function pngInputArgs(fpsStr) {
+  return ['-f', 'image2pipe', '-framerate', fpsStr, '-c:v', 'png', '-i', 'pipe:0']
+}
+
+function frameName(i) {
+  return `frame_${String(i).padStart(6, '0')}.png`
+}
+
+function waitDrain(stream) {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      stream.off('drain', onDrain)
+      stream.off('close', onClose)
+      stream.off('error', onError)
+    }
+    const onDrain = () => { cleanup(); resolve() }
+    const onClose = () => { cleanup(); reject(new Error('ffmpeg closed its input early')) }
+    const onError = (err) => { cleanup(); reject(err) }
+    stream.on('drain', onDrain)
+    stream.on('close', onClose)
+    stream.on('error', onError)
+  })
+}
+
+// Streams the input PNGs into ffmpeg one at a time. When the caller owns the input
+// directory, each frame is deleted as soon as it is sent, so the source and output
+// sequences never both sit on disk in full (serverless /tmp is only 512 MB).
+async function feedFrames(inDir, count, stdin, consume) {
+  for (let i = 1; i <= count; i++) {
+    const file = path.join(inDir, frameName(i))
+    const data = await fs.promises.readFile(file)
+    if (!stdin.write(data)) await waitDrain(stdin)
+    if (consume) await fs.promises.rm(file, { force: true })
+  }
+  stdin.end()
 }
 
 async function main() {
   const specPath = process.argv[2]
   if (!specPath) throw new Error('Usage: vegaswave.mjs <spec-file>')
   const { inDir, outDir, fps, count, startW, startH, segments } = parseSpec(specPath)
+  const consume = process.env.VEGASWAVE_CONSUME_INPUT === '1'
   fs.mkdirSync(outDir, { recursive: true })
 
   if (segments.length === 0) {
-    fs.cpSync(inDir, outDir, { recursive: true })
+    for (let i = 1; i <= count; i++) {
+      const src = path.join(inDir, frameName(i))
+      const dst = path.join(outDir, frameName(i))
+      if (consume) fs.renameSync(src, dst)
+      else fs.copyFileSync(src, dst)
+    }
     return
   }
 
   const fpsStr = String(fps)
-  const inputPattern = path.join(inDir, 'frame_%06d.png')
   const procs = []
   const transforms = []
+  let feeding = null
 
   try {
     // Pure FFmpeg chain: a single process straight from PNG sequence to PNG sequence.
@@ -321,13 +364,18 @@ async function main() {
       const seg = segments[0]
       const p = runProcess([
         '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
-        '-framerate', fpsStr, '-start_number', '1', '-i', inputPattern,
+        ...pngInputArgs(fpsStr),
         '-filter_complex', `[0:v]${wrapFilter(seg.filter)}[vout]`, '-map', '[vout]',
         ...pngOutputArgs(outDir, count),
-      ], ['ignore', 'ignore', 'pipe'])
+      ], ['pipe', 'ignore', 'pipe'])
       procs.push(p)
-      const code = await new Promise((resolve) => p.proc.on('close', resolve))
+      p.proc.stdin.on('error', () => {})
+      const closed = new Promise((resolve) => p.proc.on('close', resolve))
+      feeding = feedFrames(inDir, count, p.proc.stdin, consume)
+      const [code] = await Promise.all([closed, feeding.catch((err) => err)])
       if (code !== 0) throw new Error(`ffmpeg failed (${code}): ${p.getStderr().trim()}`)
+      const feedErr = await feeding.then(() => null, (err) => err)
+      if (feedErr) throw feedErr
       return
     }
 
@@ -341,7 +389,7 @@ async function main() {
 
     const inArgs = [
       '-nostdin', '-hide_banner', '-loglevel', 'error',
-      '-framerate', fpsStr, '-start_number', '1', '-i', inputPattern,
+      ...pngInputArgs(fpsStr),
     ]
     if (headFf) {
       inArgs.push('-filter_complex', `[0:v]${wrapFilter(headFf.filter)}[vout]`, '-map', '[vout]')
@@ -350,8 +398,10 @@ async function main() {
     }
     inArgs.push('-fps_mode', 'passthrough', '-f', 'rawvideo', '-pix_fmt', 'rgba', 'pipe:1')
 
-    const input = runProcess(inArgs, ['ignore', 'pipe', 'pipe'])
+    const input = runProcess(inArgs, ['pipe', 'pipe', 'pipe'])
     procs.push(input)
+    input.proc.stdin.on('error', () => {})
+    feeding = feedFrames(inDir, count, input.proc.stdin, consume)
     let stream = input.proc.stdout
 
     for (const seg of rest) {
@@ -408,6 +458,9 @@ async function main() {
           if (!failed) { failed = true; reject(err) }
         })
       }
+      feeding.catch((err) => {
+        if (!failed) { failed = true; reject(err) }
+      })
     })
   } catch (err) {
     for (const child of children) {

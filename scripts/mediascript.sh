@@ -555,7 +555,12 @@ materialize_deferred() {
     printf '%s\n' "${MEDIA_DEFERRED[$key]}"
   } > "$spec"
 
-  if ! "$NODE_BIN" "$VEGASWAVE_HELPER" "$spec"; then
+  # Let the helper delete source frames as it streams them when no other media shares them.
+  local consume=1
+  for other in "${!MEDIA_FRAMES_DIR[@]}"; do
+    [[ "$other" != "$key" && "${MEDIA_FRAMES_DIR[$other]}" == "$in_dir" ]] && { consume=0; break; }
+  done
+  if ! VEGASWAVE_CONSUME_INPUT="$consume" "$NODE_BIN" "$VEGASWAVE_HELPER" "$spec"; then
     rm -rf -- "$out_dir" "$spec"
     echo "Error: deferred video pipeline failed for '$key'." >&2
     exit 1
@@ -1490,7 +1495,7 @@ cmd_load() {
     # Convert VFR inputs to a predictable CFR frame sequence so frame effects,
     # overlays, and final audio/video duration stay in sync.
     # FFmpeg 7+ removed -vsync; -fps_mode replaces it (available since 5.1).
-    ffmpeg -nostdin -hide_banner -loglevel error -y -i "$raw_path" -map 0:v:0 -vf "fps=${fps}" -fps_mode cfr -start_number 1 -compression_level 1 -pred none "$frames/frame_%06d.png"
+    ffmpeg -nostdin -hide_banner -loglevel error -y -i "$raw_path" -map 0:v:0 -vf "fps=${fps}" -fps_mode cfr -start_number 1 -compression_level 1 -pred paeth "$frames/frame_%06d.png"
     local count
     count="$(find "$frames" -maxdepth 1 -type f -name 'frame_*.png' | wc -l | tr -d ' ')"
     (( count > 0 )) || { echo "Error: no frames could be extracted from '$url_or_path'." >&2; exit 1; }

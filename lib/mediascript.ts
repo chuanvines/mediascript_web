@@ -2,6 +2,7 @@ import { spawn } from "node:child_process"
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import { prefetchSources } from "./prefetch"
 
 const SCRIPT_PATH = path.join(process.cwd(), "scripts", "mediascript.sh")
 // Kept just under the route's maxDuration (300s) so the error reaches the client before the function is killed.
@@ -64,6 +65,7 @@ function runBash(script: string, workDir: string): Promise<{ stdout: string; std
         MEDIASCRIPT_IMAGES_PATH: path.join(workDir, "images"),
         MEDIASCRIPT_OUTPUT_PATH: path.join(workDir, "output"),
         MEDIASCRIPT_REMOTE_ONLY: "1",
+        MEDIASCRIPT_PREFETCH_DIR: path.join(workDir, "prefetch"),
         NODE_ENV: process.env.NODE_ENV,
       },
     })
@@ -214,7 +216,21 @@ function describeRender(contentType: string, size: number, elapsedMs: number, pr
   return `${contentType}: ${parts.join(", ")}`
 }
 
-export async function runMediaScript(script: string) {
+type RenderResult = Awaited<ReturnType<typeof renderScript>>
+
+// Discord and other embed crawlers often request the same link several times at once;
+// share one render between those identical requests instead of rendering it repeatedly.
+const pendingRenders = new Map<string, Promise<RenderResult>>()
+
+export function runMediaScript(script: string): Promise<RenderResult> {
+  const pending = pendingRenders.get(script)
+  if (pending) return pending
+  const task = renderScript(script).finally(() => pendingRenders.delete(script))
+  pendingRenders.set(script, task)
+  return task
+}
+
+async function renderScript(script: string) {
   if (activeRuns >= MAX_CONCURRENT_RUNS) {
     throw new MediaScriptError("Error: too many scripts running, try again shortly", 429)
   }
@@ -222,6 +238,13 @@ export async function runMediaScript(script: string) {
   const startedAt = performance.now()
   const workDir = await mkdtemp(path.join(tmpdir(), "mediascript-run-"))
   try {
+    const prefetchStart = performance.now()
+    const prefetch = await prefetchSources(script, path.join(workDir, "prefetch"))
+    if (prefetch.count > 0) {
+      console.log(
+        `[mediascript] prefetched ${prefetch.hits}/${prefetch.count} sources in ${formatSeconds((performance.now() - prefetchStart) / 1000)}`,
+      )
+    }
     const { stdout } = await runBash(script, workDir)
     const outputDir = path.join(workDir, "output") + path.sep
     const rendered = stdout

@@ -707,6 +707,11 @@ fetch_image_source() {
   local dest="$2"
 
   if [[ "$src" =~ ^https?:// ]]; then
+    # The server downloads every load URL in parallel before the script starts.
+    if [[ -n "${MEDIASCRIPT_PREFETCH_DIR:-}" ]] && command -v sha1sum >/dev/null 2>&1; then
+      local prefetched; prefetched="$MEDIASCRIPT_PREFETCH_DIR/$(printf '%s' "$src" | sha1sum | cut -c1-40)"
+      if [[ -s "$prefetched" ]]; then cp "$prefetched" "$dest"; return 0; fi
+    fi
     if command -v curl >/dev/null 2>&1; then
       curl -fsSL --max-time 30 -A "mediascript/1.0" "$src" -o "$dest"
     elif command -v wget >/dev/null 2>&1; then

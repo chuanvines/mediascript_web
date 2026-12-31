@@ -19,7 +19,29 @@ function redirectTo(url: string) {
   })
 }
 
-export async function GET(request: Request, { params }: { params: Promise<{ code: string[] }> }) {
+function guessContentType(script: string) {
+  const m = script.match(/(?:^|\n)\s*render\s+\S+\s+(\S+)\s*(?:\n|$)/i)
+  const fmt = m?.[1]?.toLowerCase()
+  if (!fmt) return "application/octet-stream"
+  if (fmt.includes("/")) return fmt
+  const map: Record<string, string> = {
+    mp4: "video/mp4",
+    webm: "video/webm",
+    gif: "image/gif",
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    webp: "image/webp",
+    mp3: "audio/mpeg",
+    wav: "audio/wav",
+    ogg: "audio/ogg",
+    flac: "audio/flac",
+    aac: "audio/aac",
+  }
+  return map[fmt] ?? "application/octet-stream"
+}
+
+async function handle(request: Request, params: Promise<{ code: string[] }>, headOnly: boolean) {
   const { code } = await params
   const searchParams = new URL(request.url).searchParams
   const wantsLog = searchParams.has("log") || searchParams.has("logs")
@@ -38,6 +60,18 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
       }
     }
 
+    // Some downloaders/bots probe with HEAD. Avoid an expensive render when possible.
+    if (headOnly && !wantsLog) {
+      return new Response(null, {
+        status: 200,
+        headers: {
+          "Content-Type": guessContentType(script),
+          "Cache-Control": "public, max-age=3600",
+          "Accept-Ranges": "none",
+        },
+      })
+    }
+
     const result = await runMediaScript(script)
     if (wantsLog) return textResponse(result.log)
     if (result.kind === "text") return textResponse(result.text)
@@ -50,12 +84,15 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
       }
     }
 
-    return new Response(new Uint8Array(result.body), {
+    const body = new Uint8Array(result.body)
+    return new Response(headOnly ? null : body, {
       headers: {
         "Content-Type": result.contentType,
+        "Content-Length": String(body.byteLength),
         "Content-Disposition": `inline; filename="${result.filename}"`,
         "Cache-Control": "public, max-age=31536000, immutable",
         "X-Render-Log": result.log,
+        "Accept-Ranges": "none",
       },
     })
   } catch (error) {
@@ -63,4 +100,12 @@ export async function GET(request: Request, { params }: { params: Promise<{ code
     console.error("[mediascript] unexpected error", error)
     return textResponse("Error: internal error", 500)
   }
+}
+
+export async function GET(request: Request, ctx: { params: Promise<{ code: string[] }> }) {
+  return handle(request, ctx.params, false)
+}
+
+export async function HEAD(request: Request, ctx: { params: Promise<{ code: string[] }> }) {
+  return handle(request, ctx.params, true)
 }

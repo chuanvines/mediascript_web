@@ -2537,8 +2537,8 @@ vegaswave_frame() {
   local in="$1" out="$2" xs="$3" xf="$4" xi="$5" xp="$6" ys="$7" yf="$8" yi="$9" yp="${10}" t="${11}"
   local x="X+($xi)*W*sin(PI*($xf)*Y/H+($xp)+($xs)*$t)"
   local y="Y+($yi)*H*sin(PI*($yf)*X/W+($yp)+($ys)*$t)"
-  local mx="st(0,($x)-2*W*floor(($x)/(2*W)));if(lt(ld(0),W),ld(0),2*W-1-ld(0))"
-  local my="st(1,($y)-2*H*floor(($y)/(2*H)));if(lt(ld(1),H),ld(1),2*H-1-ld(1))"
+  local mx="min(max($x,0),W-1)"
+  local my="min(max($y,0),H-1)"
   local at="${mx//,/\\,},${my//,/\\,}"
   ffmpeg -nostdin -hide_banner -loglevel error -y -i "$in" \
     -vf "format=gbrap,geq=r='r($at)':g='g($at)':b='b($at)':a='alpha($at)':interpolation=bilinear,format=rgba" \
@@ -2554,8 +2554,8 @@ vegaswave_sequence() {
   local t="floor((N/$fps)*1000000000+0.5)/1000000000"
   local x="X+($xi)*W*sin(PI*($xf)*Y/H+($xp)+($xs)*($t))"
   local y="Y+($yi)*H*sin(PI*($yf)*X/W+($yp)+($ys)*($t))"
-  local mx="st(0,($x)-2*W*floor(($x)/(2*W)));if(lt(ld(0),W),ld(0),2*W-1-ld(0))"
-  local my="st(1,($y)-2*H*floor(($y)/(2*H)));if(lt(ld(1),H),ld(1),2*H-1-ld(1))"
+  local mx="min(max($x,0),W-1)"
+  local my="min(max($y,0),H-1)"
   local at="${mx//,/\\,},${my//,/\\,}"
   mkdir -p "$output_dir"
   ffmpeg -nostdin -hide_banner -loglevel error -y \

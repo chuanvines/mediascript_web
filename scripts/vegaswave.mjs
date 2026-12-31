@@ -22,14 +22,11 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { Transform } from 'node:stream'
 
-// Horizontal-only wave (yi == 0): bit-identical to single-threaded ffmpeg geq
-// with bilinear interpolation and mirrored edges.
+// Horizontal-only wave (yi == 0): bilinear sampling with replicated (clamped) edges.
 function makeWaveX(W, H, fps, xs, xf, xi, xp) {
-  const twoW = 2 * W
   const wMax = Math.max(0, W - 2)
   const hMax = Math.max(0, H - 2)
-  const u0Row = new Int32Array(H)
-  const dfRow = new Float64Array(H)
+  const dxRow = new Float64Array(H)
   const stride = W * 4
   const ax = xi * W
   const px = Math.PI * xf / H
@@ -38,19 +35,14 @@ function makeWaveX(W, H, fps, xs, xf, xi, xp) {
     const t = Math.floor((n / fps) * 1e9 + 0.5) / 1e9
     const ph = xp + xs * t
     for (let y = 0; y < H; y++) {
-      const dx = ax * Math.sin(px * y + ph)
-      const d0 = Math.floor(dx)
-      u0Row[y] = ((d0 % twoW) + twoW) % twoW
-      dfRow[y] = dx - d0
+      dxRow[y] = ax * Math.sin(px * y + ph)
     }
     for (let y = 0; y < H; y++) {
-      const u0 = u0Row[y], df = dfRow[y]
+      const dx = dxRow[y]
       const srcRow = (y < hMax ? y : hMax) * stride
       const rowOff = y * stride
       for (let x = 0; x < W; x++) {
-        let ux = x + u0
-        if (ux >= twoW) ux -= twoW
-        const fx0 = ux < W ? ux + df : (twoW - 1 - ux) - df
+        const fx0 = x + dx
         const fx = fx0 < 0 ? 0 : (fx0 > wMax ? wMax : fx0)
         const ix = fx | 0, a = fx - ix, b = 1 - a
         const i0 = srcRow + (ix << 2), i1 = i0 + 4, o = rowOff + (x << 2)
@@ -63,13 +55,11 @@ function makeWaveX(W, H, fps, xs, xf, xi, xp) {
   }
 }
 
-// Vertical-only wave (xi == 0): bit-identical to single-threaded geq.
+// Vertical-only wave (xi == 0): bilinear sampling with replicated (clamped) edges.
 function makeWaveY(W, H, fps, ys, yf, yi, yp) {
-  const twoH = 2 * H
   const wMax = Math.max(0, W - 2)
   const hMax = Math.max(0, H - 2)
-  const dyMod = new Int32Array(W)
-  const dyF = new Float64Array(W)
+  const dyCol = new Float64Array(W)
   const stride = W * 4
   const ay = yi * H
   const py = Math.PI * yf / W
@@ -78,17 +68,12 @@ function makeWaveY(W, H, fps, ys, yf, yi, yp) {
     const t = Math.floor((n / fps) * 1e9 + 0.5) / 1e9
     const ph = yp + ys * t
     for (let x = 0; x < W; x++) {
-      const dy = ay * Math.sin(py * x + ph)
-      const d0 = Math.floor(dy)
-      dyMod[x] = ((d0 % twoH) + twoH) % twoH
-      dyF[x] = dy - d0
+      dyCol[x] = ay * Math.sin(py * x + ph)
     }
     for (let y = 0; y < H; y++) {
       const rowOff = y * stride
       for (let x = 0; x < W; x++) {
-        let uy = y + dyMod[x]
-        if (uy >= twoH) uy -= twoH
-        const fy0 = uy < H ? uy + dyF[x] : (twoH - 1 - uy) - dyF[x]
+        const fy0 = y + dyCol[x]
         const fy = fy0 < 0 ? 0 : (fy0 > hMax ? hMax : fy0)
         const ix = x < wMax ? x : wMax
         const iy = fy | 0, a = fy - iy, b = 1 - a
@@ -103,12 +88,12 @@ function makeWaveY(W, H, fps, ys, yf, yi, yp) {
 }
 
 // General 2D wave when both X and Y intensities are non-zero.
+// Uses bilinear sampling with replicated (clamped) edges.
 function makeWave2D(W, H, fps, params) {
   const [xs, xf, xi, xp, ys, yf, yi, yp] = params.map(Number)
-  const twoW = 2 * W, twoH = 2 * H
   const wMax = Math.max(0, W - 2), hMax = Math.max(0, H - 2)
-  const u0Row = new Int32Array(H), dfRow = new Float64Array(H)
-  const v0Col = new Int32Array(W), dfCol = new Float64Array(W)
+  const dxRow = new Float64Array(H)
+  const dyCol = new Float64Array(W)
   const stride = W * 4
   const ax = xi * W, px = Math.PI * xf / H
   const ay = yi * H, py = Math.PI * yf / W
@@ -117,30 +102,18 @@ function makeWave2D(W, H, fps, params) {
     const t = Math.floor((n / fps) * 1e9 + 0.5) / 1e9
     const phx = xp + xs * t, phy = yp + ys * t
     for (let y = 0; y < H; y++) {
-      const dx = ax * Math.sin(px * y + phx)
-      const d0 = Math.floor(dx)
-      u0Row[y] = ((d0 % twoW) + twoW) % twoW
-      dfRow[y] = dx - d0
+      dxRow[y] = ax * Math.sin(px * y + phx)
     }
     for (let x = 0; x < W; x++) {
-      const dy = ay * Math.sin(py * x + phy)
-      const d0 = Math.floor(dy)
-      v0Col[x] = ((d0 % twoH) + twoH) % twoH
-      dfCol[x] = dy - d0
+      dyCol[x] = ay * Math.sin(py * x + phy)
     }
     for (let y = 0; y < H; y++) {
-      const u0 = u0Row[y], dfx = dfRow[y], rowOff = y * stride
+      const dfx = dxRow[y], rowOff = y * stride
       for (let x = 0; x < W; x++) {
-        let ux = x + u0
-        if (ux >= twoW) ux -= twoW
-        const fx0 = ux < W ? ux + dfx : (twoW - 1 - ux) - dfx
-        const fx = fx0 < 0 ? 0 : (fx0 > wMax ? wMax : fx0)
+        const fx = Math.max(0, Math.min(wMax, x + dfx))
         const ix = fx | 0, axf = fx - ix
 
-        let uy = y + v0Col[x]
-        if (uy >= twoH) uy -= twoH
-        const fy0 = uy < H ? uy + dfCol[x] : (twoH - 1 - uy) - dfCol[x]
-        const fy = fy0 < 0 ? 0 : (fy0 > hMax ? hMax : fy0)
+        const fy = Math.max(0, Math.min(hMax, y + dyCol[x]))
         const iy = fy | 0, ayf = fy - iy
 
         const i00 = iy * stride + (ix << 2), i01 = i00 + stride

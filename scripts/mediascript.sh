@@ -24,6 +24,7 @@ set -euo pipefail
 #   seesaw clip
 #   wiggle clip DIRECTION=right AMOUNT=10 WAVELENGTHS=0.5 SPEED=1 LOOP=false
 #   audiopitch clip 2**(7/12)        # ratio 0.12..2, needs sox; length unchanged
+#   audiodestroy clip                # stacks acontrast=100 x10 on audio
 #   multipitch clip 0,7,12 NORMALIZE=false ENGINE=bungee FORMANTS=false
 #                                    # -48..48 semitones or chords ("major 12@0.5"), up to 12 pitches
 #   swaprgba image bgr               # CHANNELS= (or bare) output R,G,B[,A] from r g b a 0 1 (also: bgra, gg0)
@@ -184,6 +185,25 @@ cmd_audiopitch() {
   ffmpeg -nostdin -hide_banner -loglevel error -y -i "$input" -map 0:a:0 -af aresample=async=1:first_pts=0 -c:a pcm_s16le "$pcm"
   sox -G "$pcm" "$out" pitch "$cents"
   rm -f "$pcm"
+  MEDIA_AUDIO["$key"]="$out"
+}
+
+# audiodestroy MEDIA_KEY: destroy audio by chaining ffmpeg acontrast=100 ten times.
+# The rendered audio is stored on MEDIA_AUDIO so it applies to audio-only, video and GIF outputs.
+cmd_audiodestroy() {
+  local key="${1:?audiodestroy requires MEDIA_KEY}"
+  shift
+  (( $# == 0 )) || { echo "Error: audiodestroy takes only MEDIA_KEY." >&2; exit 1; }
+  [[ -n "${MEDIA_SVG[$key]+x}" ]] || { echo "Error: unknown MEDIA_KEY '$key'" >&2; exit 1; }
+  command -v ffmpeg >/dev/null 2>&1 || { echo "Error: ffmpeg is required for audiodestroy." >&2; exit 1; }
+
+  local input="${MEDIA_AUDIO[$key]:-${MEDIA_SOURCE[$key]:-}}"
+  [[ -n "$input" ]] && has_audio "$input" || { echo "Error: '$key' has no audio to destroy." >&2; exit 1; }
+
+  local out="$TMP_DIR/${key}_audiodestroy_${RANDOM}${RANDOM}.wav"
+  ffmpeg -nostdin -hide_banner -loglevel error -y -i "$input" -map 0:a:0 \
+    -af "aresample=async=1:first_pts=0,acontrast=100,acontrast=100,acontrast=100,acontrast=100,acontrast=100,acontrast=100,acontrast=100,acontrast=100,acontrast=100,acontrast=100" \
+    -c:a pcm_s16le "$out"
   MEDIA_AUDIO["$key"]="$out"
 }
 
@@ -605,7 +625,7 @@ flush_deferred_for_command() {
   local cmd="$1"; shift
   if is_deferrable_cmd "$cmd"; then return 0; fi
   case "$cmd" in
-    audioputreplace|audioputmix|audiopitch|multipitch|repeat|repeatduration|get|function|convert)
+    audioputreplace|audioputmix|audiopitch|audiodestroy|multipitch|repeat|repeatduration|get|function|convert)
       return 0 ;;
   esac
   local skip_key="" k arg val
@@ -3809,7 +3829,7 @@ run_line() {
   local -a rest=("${PARSED_ARGS[@]:1}")
   # Picture commands cannot work on audio-only media.
   case "$cmd" in
-    load|copy|clone|reverse|seesaw|audiopitch|multipitch|convert|audioputreplace|audioputmix|repeat|repeatduration|render|create) ;;
+    load|copy|clone|reverse|seesaw|audiopitch|audiodestroy|multipitch|convert|audioputreplace|audioputmix|repeat|repeatduration|render|create) ;;
     *)
       local arg
       for arg in "${rest[@]:0:2}"; do
@@ -3825,6 +3845,7 @@ run_line() {
     seesaw)      cmd_seesaw "${rest[@]}" ;;
     wiggle)      cmd_wiggle "${rest[@]}" ;;
     audiopitch)  cmd_audiopitch "${rest[@]}" ;;
+    audiodestroy) cmd_audiodestroy "${rest[@]}" ;;
     multipitch)  cmd_multipitch "${rest[@]}" ;;
     load)        cmd_load "${rest[@]}" ;;
     create)      cmd_create "${rest[@]}" ;;

@@ -101,6 +101,8 @@ declare -A MEDIA_DEFERRED_W   # on-disk frame width before the deferred queue be
 declare -A MEDIA_DEFERRED_H   # on-disk frame height before the deferred queue began
 declare -A LOAD_TRIM_SECONDS  # load hint: first following command trims video to this duration
 declare -A LOAD_TRIM_FRAMES   # load hint: first following command only needs this many frames
+declare -A LOAD_STREAM_VIDEO  # load hint: load -> lightrays+ -> render (mp4/webm) skips PNG extraction
+declare -A MEDIA_STREAM_VIDEO # key has no extracted PNG frames; render streams source -> JS -> encoder
 DEFER_OP_SEQ=0
 
 # ---------- Helpers ----------
@@ -526,6 +528,68 @@ set_frames() {
   sync_svg_from_layer "$key"
 }
 
+# True when a video key was kept unextracted for direct decode -> JS -> encode streaming.
+stream_ready() {
+  local key="$1"
+  (( DEFER_AVAILABLE )) || return 1
+  [[ "${MEDIA_STREAM_VIDEO[$key]:-0}" == 1 ]] || return 1
+  [[ "${MEDIA_KIND[$key]:-image}" == video ]] || return 1
+  [[ -n "${MEDIA_SOURCE[$key]:-}" && -s "${MEDIA_SOURCE[$key]}" ]] || return 1
+  return 0
+}
+
+# Probe decoded display dimensions for a video file, accounting for ±90° rotation metadata.
+probe_video_dimensions() {
+  local file="$1"
+  ffprobe -v error -select_streams v:0 \
+    -show_entries stream=width,height:stream_tags=rotate:stream_side_data=rotation \
+    -of default=noprint_wrappers=1 "$file" 2>/dev/null |
+    LC_ALL=C awk -F= '
+      $1 == "width" && w == "" { w = $2 }
+      $1 == "height" && h == "" { h = $2 }
+      ($1 == "rotation" || $1 == "rotate") {
+        r = int($2)
+        if (r < 0) r = -r
+        if (r % 180 == 90) swap = 1
+      }
+      END {
+        if (w ~ /^[0-9]+$/ && h ~ /^[0-9]+$/) {
+          if (swap) print h, w
+          else print w, h
+        }
+      }
+    '
+}
+
+# Stream a direct-mode video (source -> queued ops -> mp4/webm) without touching PNGs on disk.
+render_stream_video() {
+  local key="$1" format="$2" anim_path="$3"
+  local source="${MEDIA_SOURCE[$key]}" fps="${MEDIA_FPS[$key]:-25}"
+  local audio_input="${MEDIA_AUDIO[$key]:-$source}" audio_file=""
+  if has_audio "$audio_input"; then audio_file="$audio_input"; fi
+
+  local spec="$TMP_DIR/${key}_stream_${RANDOM}${RANDOM}.spec"
+  {
+    printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+      "$source" "$anim_path" "$fps" "$format" \
+      "${MEDIA_DEFERRED_W[$key]:-${MEDIA_W[$key]}}" \
+      "${MEDIA_DEFERRED_H[$key]:-${MEDIA_H[$key]}}" \
+      "$audio_file"
+    printf '%s\n' "${MEDIA_DEFERRED[$key]}"
+  } > "$spec"
+
+  if ! "$NODE_BIN" "$VEGASWAVE_HELPER" --stream-video "$spec"; then
+    rm -f -- "$spec" "$anim_path"
+    echo "Error: direct video streaming pipeline failed for '$key'." >&2
+    exit 1
+  fi
+  rm -f -- "$spec"
+  [[ -s "$anim_path" ]] || {
+    echo "Error: direct video streaming pipeline produced no output for '$key'." >&2
+    exit 1
+  }
+}
+
 # True when a video/gif key can queue pixel effects into a single fused pipeline.
 defer_ready() {
   local key="$1"
@@ -706,6 +770,7 @@ flush_deferred_for_command() {
   for k in "${!MEDIA_DEFERRED[@]}"; do
     [[ -n "${MEDIA_DEFERRED[$k]:-}" ]] || continue
     [[ -z "$skip_key" || "$k" != "$skip_key" ]] || continue
+    if [[ "$cmd" == render && "${MEDIA_STREAM_VIDEO[$k]:-0}" == 1 ]]; then continue; fi
     for arg in "$@"; do
       val="$arg"
       [[ "$arg" == *=* ]] && val="${arg#*=}"
@@ -1538,7 +1603,7 @@ cmd_load() {
   local raw_path; raw_path="$(mktemp "$TMP_DIR/${key}_source.XXXXXX")"
   fetch_image_source "$url_or_path" "$raw_path"
   unset 'MEDIA_REPLACE[$key]' 'MEDIA_AUDIO[$key]' 'MEDIA_SOURCE[$key]' 'MEDIA_LAYER[$key]' 'MEDIA_TAG[$key]' 'MEDIA_REPEAT_COUNT[$key]' 'MEDIA_REPEAT_DURATION[$key]' \
-    'MEDIA_DEFERRED[$key]' 'MEDIA_DEFERRED_W[$key]' 'MEDIA_DEFERRED_H[$key]'
+    'MEDIA_DEFERRED[$key]' 'MEDIA_DEFERRED_W[$key]' 'MEDIA_DEFERRED_H[$key]' 'MEDIA_STREAM_VIDEO[$key]'
   if is_audio_only "$raw_path"; then
     MEDIA_KIND["$key"]="audio"; MEDIA_SOURCE["$key"]="$raw_path"
     MEDIA_SVG["$key"]=""; MEDIA_W["$key"]=0; MEDIA_H["$key"]=0
@@ -1564,7 +1629,6 @@ cmd_load() {
   if [[ "$is_animated" == true ]]; then
     command -v ffmpeg >/dev/null 2>&1 || { echo "Error: ffmpeg is required to load videos and GIFs." >&2; exit 1; }
     command -v ffprobe >/dev/null 2>&1 || { echo "Error: ffprobe is required to load videos and GIFs." >&2; exit 1; }
-    local frames; frames="$(mktemp -d "$TMP_DIR/${key}_frames.XXXXXX")"
     local fps duration
     fps="$(ffprobe -v error -select_streams v:0 -show_entries stream=avg_frame_rate -of default=noprint_wrappers=1:nokey=1 "$raw_path" 2>/dev/null | head -n1)"
     [[ -n "$fps" && "$fps" != 0/0 ]] || fps=25
@@ -1581,32 +1645,50 @@ cmd_load() {
     fi
     duration="$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$raw_path" 2>/dev/null | head -n1)"
     [[ "$duration" =~ ^[0-9]+([.][0-9]+)?$ ]] || duration=0
-    # Convert VFR inputs to a predictable CFR frame sequence so frame effects,
-    # overlays, and final audio/video duration stay in sync.
-    # FFmpeg 7+ removed -vsync; -fps_mode replaces it (available since 5.1).
-    local -a frame_limit=()
-    if [[ -n "${LOAD_TRIM_SECONDS["$key"]:-}" ]]; then
-      local keep_frames
-      keep_frames="$(LC_ALL=C awk -v d="${LOAD_TRIM_SECONDS["$key"]}" -v f="$fps" 'BEGIN { n = int(d * f + 0.5); print (n < 1 ? 1 : n) }')"
-      frame_limit=(-frames:v "$keep_frames")
-    elif [[ -n "${LOAD_TRIM_FRAMES["$key"]:-}" ]]; then
-      frame_limit=(-frames:v "${LOAD_TRIM_FRAMES["$key"]}")
+    if [[ "$is_gif" == false && "${LOAD_STREAM_VIDEO["$key"]:-0}" == 1 && "$DEFER_AVAILABLE" == 1 ]]; then
+      local stream_dims stream_w stream_h
+      stream_dims="$(probe_video_dimensions "$raw_path")"
+      stream_w="${stream_dims%% *}"; stream_h="${stream_dims##* }"
+      if [[ "$stream_w" =~ ^[1-9][0-9]*$ && "$stream_h" =~ ^[1-9][0-9]*$ ]]; then
+        MEDIA_W["$key"]="$stream_w"; MEDIA_H["$key"]="$stream_h"
+        MEDIA_LAYER["$key"]="$raw_path"
+        MEDIA_FPS["$key"]="$fps"
+        MEDIA_SOURCE["$key"]="$raw_path"
+        MEDIA_DURATION["$key"]="$duration"
+        MEDIA_KIND["$key"]="video"
+        MEDIA_STREAM_VIDEO["$key"]=1
+        unset 'LOAD_STREAM_VIDEO[$key]' 'LOAD_TRIM_SECONDS[$key]' 'LOAD_TRIM_FRAMES[$key]'
+      fi
     fi
-    unset 'LOAD_TRIM_SECONDS[$key]' 'LOAD_TRIM_FRAMES[$key]'
-    ffmpeg -nostdin -hide_banner -loglevel error -y -i "$raw_path" -map 0:v:0 -vf "fps=${fps}" -fps_mode cfr -start_number 1 "${frame_limit[@]}" -compression_level 1 -pred paeth "$frames/frame_%06d.png"
-    local count
-    count="$(find "$frames" -maxdepth 1 -type f -name 'frame_*.png' | wc -l | tr -d ' ')"
-    (( count > 0 )) || { echo "Error: no frames could be extracted from '$url_or_path'." >&2; exit 1; }
-    local layer_path="$frames/frame_000001.png" dims w h
-    dims="$(probe_dimensions "$layer_path")"; w="${dims%% *}"; h="${dims##* }"
-    MEDIA_W["$key"]="$w"; MEDIA_H["$key"]="$h"
-    MEDIA_LAYER["$key"]="$layer_path"
-    MEDIA_FRAMES_DIR["$key"]="$frames"
-    MEDIA_FRAME_COUNT["$key"]="$count"
-    MEDIA_FPS["$key"]="$fps"
-    MEDIA_SOURCE["$key"]="$raw_path"
-    MEDIA_DURATION["$key"]="$duration"
-    if [[ "$is_gif" == true ]]; then MEDIA_KIND["$key"]="gif"; else MEDIA_KIND["$key"]="video"; fi
+    if [[ "${MEDIA_STREAM_VIDEO["$key"]:-0}" != 1 ]]; then
+      local frames; frames="$(mktemp -d "$TMP_DIR/${key}_frames.XXXXXX")"
+      # Convert VFR inputs to a predictable CFR frame sequence so frame effects,
+      # overlays, and final audio/video duration stay in sync.
+      # FFmpeg 7+ removed -vsync; -fps_mode replaces it (available since 5.1).
+      local -a frame_limit=()
+      if [[ -n "${LOAD_TRIM_SECONDS["$key"]:-}" ]]; then
+        local keep_frames
+        keep_frames="$(LC_ALL=C awk -v d="${LOAD_TRIM_SECONDS["$key"]}" -v f="$fps" 'BEGIN { n = int(d * f + 0.5); print (n < 1 ? 1 : n) }')"
+        frame_limit=(-frames:v "$keep_frames")
+      elif [[ -n "${LOAD_TRIM_FRAMES["$key"]:-}" ]]; then
+        frame_limit=(-frames:v "${LOAD_TRIM_FRAMES["$key"]}")
+      fi
+      unset 'LOAD_TRIM_SECONDS[$key]' 'LOAD_TRIM_FRAMES[$key]' 'LOAD_STREAM_VIDEO[$key]'
+      ffmpeg -nostdin -hide_banner -loglevel error -y -i "$raw_path" -map 0:v:0 -vf "fps=${fps}" -fps_mode cfr -start_number 1 "${frame_limit[@]}" -compression_level 1 -pred paeth "$frames/frame_%06d.png"
+      local count
+      count="$(find "$frames" -maxdepth 1 -type f -name 'frame_*.png' | wc -l | tr -d ' ')"
+      (( count > 0 )) || { echo "Error: no frames could be extracted from '$url_or_path'." >&2; exit 1; }
+      local layer_path="$frames/frame_000001.png" dims w h
+      dims="$(probe_dimensions "$layer_path")"; w="${dims%% *}"; h="${dims##* }"
+      MEDIA_W["$key"]="$w"; MEDIA_H["$key"]="$h"
+      MEDIA_LAYER["$key"]="$layer_path"
+      MEDIA_FRAMES_DIR["$key"]="$frames"
+      MEDIA_FRAME_COUNT["$key"]="$count"
+      MEDIA_FPS["$key"]="$fps"
+      MEDIA_SOURCE["$key"]="$raw_path"
+      MEDIA_DURATION["$key"]="$duration"
+      if [[ "$is_gif" == true ]]; then MEDIA_KIND["$key"]="gif"; else MEDIA_KIND["$key"]="video"; fi
+    fi
   else
     local dims w h
     dims="$(probe_dimensions "$raw_path")"; w="${dims%% *}"; h="${dims##* }"
@@ -1646,7 +1728,7 @@ cmd_create() {
   MEDIA_H["$key"]="$h"
   MEDIA_KIND["$key"]="image"
   unset 'MEDIA_REPLACE[$key]' 'MEDIA_AUDIO[$key]' 'MEDIA_SOURCE[$key]' \
-    'MEDIA_DEFERRED[$key]' 'MEDIA_DEFERRED_W[$key]' 'MEDIA_DEFERRED_H[$key]'
+    'MEDIA_DEFERRED[$key]' 'MEDIA_DEFERRED_W[$key]' 'MEDIA_DEFERRED_H[$key]' 'MEDIA_STREAM_VIDEO[$key]'
   write_solid_svg "$key" "$w" "$h" "$r" "$g" "$b" "$a"
   write_solid_layer "$key" "$w" "$h" "$r" "$g" "$b" "$a"
 }
@@ -2081,7 +2163,7 @@ cmd_lightrays() {
     echo "Error: unknown or empty MEDIA_KEY '$key'" >&2
     exit 1
   }
-  if defer_ready "$key"; then
+  if stream_ready "$key" || defer_ready "$key"; then
     queue_lr "$key" "$sensitivity" "$strength"
     return 0
   fi
@@ -3469,6 +3551,13 @@ cmd_render() {
     local tag="${MEDIA_TAG[$key]:-}"
     if [[ -z "$tag" ]]; then tag="$RANDOM"; MEDIA_TAG["$key"]="$tag"; fi
     anim_path="${OUTPUT_DIR%/}/${key}.overlay.${tag}.${anim_ext}"
+
+    if [[ "${MEDIA_STREAM_VIDEO[$key]:-0}" == 1 && -n "${MEDIA_DEFERRED[$key]:-}" && ( "$anim_ext" == mp4 || "$anim_ext" == webm ) ]]; then
+      render_stream_video "$key" "$anim_ext" "$anim_path"
+      echo "$anim_path"
+      return 0
+    fi
+
     frames="${MEDIA_FRAMES_DIR[$key]}"; fps="${MEDIA_FPS[$key]}"; count="${MEDIA_FRAME_COUNT[$key]}"
     source="${MEDIA_SOURCE[$key]:-}"
 
@@ -4179,23 +4268,65 @@ run_line() {
 # If a loaded video is immediately trimmed by the next top-level command
 # (reexport or setframecount), only extract the frames that command can keep.
 collect_load_hints() {
-  local text="$1" line pending="" cmd key limit seen
+  local text="$1" line pending="" cmd key limit seen first arg val mime
   local -A load_count=()
+  local -A stream_state=()
+  local allow_stream=1
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     line="${line#"${line%%[![:space:]]*}"}"
     line="${line%"${line##*[![:space:]]}"}"
     [[ -z "$line" || "$line" == \#* ]] && continue
-    tokenize_command_line "$line" || { pending=""; continue; }
+    first="${line%%[[:space:]]*}"
+    case "${first,,}" in
+      foreachframe|dobetween|reexport|if|function|call)
+        allow_stream=0 ;;
+    esac
+    tokenize_command_line "$line" || { pending=""; allow_stream=0; continue; }
     (( ${#PARSED_ARGS[@]} > 0 )) || continue
     cmd="${PARSED_ARGS[0],,}"
     if [[ "$cmd" == load ]]; then
       pending="${PARSED_ARGS[2]:-}"
-      [[ -z "$pending" ]] || load_count["$pending"]=$(( ${load_count["$pending"]:-0} + 1 ))
+      if [[ -n "$pending" ]]; then
+        load_count["$pending"]=$(( ${load_count["$pending"]:-0} + 1 ))
+        if (( ${load_count["$pending"]} == 1 )); then
+          stream_state["$pending"]="loaded"
+        else
+          stream_state["$pending"]="invalid"
+        fi
+      fi
       continue
     fi
-    [[ -n "$pending" ]] || continue
     key="${PARSED_ARGS[1]:-}"
+    if [[ "$cmd" == lightrays && -n "$key" && -n "${stream_state["$key"]+x}" ]]; then
+      if [[ "${stream_state["$key"]}" == loaded || "${stream_state["$key"]}" == lightrays ]]; then
+        stream_state["$key"]="lightrays"
+      else
+        stream_state["$key"]="invalid"
+      fi
+    elif [[ "$cmd" == render && -n "$key" && -n "${stream_state["$key"]+x}" ]]; then
+      mime="${PARSED_ARGS[2]:-}"
+      mime="${mime,,}"
+      if [[ "${stream_state["$key"]}" == lightrays && ${#PARSED_ARGS[@]} -le 3 ]] &&
+         [[ -z "$mime" || "$mime" == video/mp4 || "$mime" == mp4 || "$mime" == video || "$mime" == video/webm || "$mime" == webm ]]; then
+        stream_state["$key"]="ready"
+      else
+        stream_state["$key"]="invalid"
+      fi
+    else
+      for seen in "${!stream_state[@]}"; do
+        [[ "${stream_state["$seen"]}" == invalid ]] && continue
+        for arg in "${PARSED_ARGS[@]:1}"; do
+          val="$arg"
+          [[ "$arg" == *=* ]] && val="${arg#*=}"
+          if [[ "$arg" == "$seen" || "$val" == "$seen" ]]; then
+            stream_state["$seen"]="invalid"
+            break
+          fi
+        done
+      done
+    fi
+    [[ -n "$pending" ]] || continue
     if [[ "$key" == "$pending" ]]; then
       case "$cmd" in
         reexport)
@@ -4217,6 +4348,13 @@ collect_load_hints() {
       unset 'LOAD_TRIM_SECONDS[$seen]' 'LOAD_TRIM_FRAMES[$seen]'
     fi
   done
+  if (( allow_stream )); then
+    for seen in "${!stream_state[@]}"; do
+      if [[ "${stream_state["$seen"]}" == ready && ${load_count["$seen"]:-0} -eq 1 ]]; then
+        LOAD_STREAM_VIDEO["$seen"]=1
+      fi
+    done
+  fi
 }
 
 main() {

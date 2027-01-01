@@ -692,22 +692,19 @@ class KernelTransform extends Transform {
     }
     cb()
   }
+
+  _flush(cb) {
+    if (this.kernels.length > 0 && this.accLen !== 0) {
+      cb(new Error(`Incomplete video frame received (${this.accLen}/${this.frameBytes} bytes)`))
+      return
+    }
+    cb()
+  }
 }
 
-function parseSpec(specPath) {
-  const lines = fs.readFileSync(specPath, 'utf8').split('\n')
-  const inDir = lines[0]
-  const outDir = lines[1]
-  const fps = Number(lines[2])
-  const count = Number.parseInt(lines[3], 10)
-  const startW = Number.parseInt(lines[4], 10)
-  const startH = Number.parseInt(lines[5], 10)
-  if (!inDir || !outDir || !(fps > 0) || !(count > 0) || !(startW > 0) || !(startH > 0)) {
-    throw new Error('Invalid deferred pipeline spec header')
-  }
-
+function parseOpSegments(lines, startIndex, startW, startH) {
   const segments = []
-  for (let i = 6; i < lines.length; i++) {
+  for (let i = startIndex; i < lines.length; i++) {
     const line = lines[i]
     if (!line) continue
     const cols = line.split('\t')
@@ -798,7 +795,48 @@ function parseSpec(specPath) {
     seg.outH = curH
   }
 
+  return segments
+}
+
+function parseSpec(specPath) {
+  const lines = fs.readFileSync(specPath, 'utf8').split('\n')
+  const inDir = lines[0]
+  const outDir = lines[1]
+  const fps = Number(lines[2])
+  const count = Number.parseInt(lines[3], 10)
+  const startW = Number.parseInt(lines[4], 10)
+  const startH = Number.parseInt(lines[5], 10)
+  if (!inDir || !outDir || !(fps > 0) || !(count > 0) || !(startW > 0) || !(startH > 0)) {
+    throw new Error('Invalid deferred pipeline spec header')
+  }
+
+  const segments = parseOpSegments(lines, 6, startW, startH)
   return { inDir, outDir, fps, count, startW, startH, segments }
+}
+
+// Stream spec format (passed with --stream-video <spec-file>):
+//   line 1: input video path
+//   line 2: output video path
+//   line 3: fps (number)
+//   line 4: output format (mp4 or webm)
+//   line 5: input frame width (integer)
+//   line 6: input frame height (integer)
+//   line 7: audio input path (empty string if no audio)
+//   lines 8+: same tab-separated op lines as parseSpec
+function parseStreamVideoSpec(specPath) {
+  const lines = fs.readFileSync(specPath, 'utf8').split('\n').map((l) => l.replace(/\r$/, ''))
+  const inFile = lines[0]
+  const outFile = lines[1]
+  const fps = Number(lines[2])
+  const format = (lines[3] || '').toLowerCase()
+  const startW = Number.parseInt(lines[4], 10)
+  const startH = Number.parseInt(lines[5], 10)
+  const audioFile = lines[6] || ''
+  if (!inFile || !outFile || !(fps > 0) || (format !== 'mp4' && format !== 'webm') || !(startW > 0) || !(startH > 0)) {
+    throw new Error('Invalid stream-video pipeline spec header')
+  }
+  const segments = parseOpSegments(lines, 7, startW, startH)
+  return { inFile, outFile, fps, format, startW, startH, audioFile, segments }
 }
 
 function wrapFilter(filter) {
@@ -993,7 +1031,143 @@ async function runSnapshotPipeline({ inDir, outDir, fps, count, startW, startH, 
   if (frameIdx !== count) throw new Error(`Snapshot pipeline got ${frameIdx} frames, expected ${count}`)
 }
 
+// Direct video-to-video streaming pipeline: decodes input video to rawvideo RGBA,
+// runs queued JS/FFmpeg stages in memory, and encodes directly to MP4/WebM with no
+// intermediate PNG frames written to disk.
+async function runDirectVideoPipeline({ inFile, outFile, fps, format, startW, startH, audioFile, segments }) {
+  if (segments.some((seg) => seg.type === 'snap')) {
+    throw new Error('Direct video pipeline does not support snap markers')
+  }
+  const fpsStr = String(fps)
+  const x264Preset = process.env.MEDIASCRIPT_X264_PRESET || 'veryfast'
+  const vp9CpuUsed = process.env.MEDIASCRIPT_VP9_CPU_USED || '5'
+  fs.mkdirSync(path.dirname(outFile), { recursive: true })
+
+  const procs = []
+  const transforms = []
+  try {
+    const rest = [...segments]
+    let headFf = null
+    if (rest.length > 0 && rest[0].type === 'ff') headFf = rest.shift()
+    let tailFf = null
+    if (rest.length > 0 && rest[rest.length - 1].type === 'ff') tailFf = rest.pop()
+
+    const decodeFilter = headFf
+      ? `fps=${fpsStr},${wrapFilter(headFf.filter)}`
+      : `fps=${fpsStr},format=rgba`
+    const input = runProcess([
+      '-nostdin', '-hide_banner', '-loglevel', 'error',
+      '-i', inFile,
+      '-map', '0:v:0',
+      '-vf', decodeFilter,
+      '-fps_mode', 'cfr',
+      '-f', 'rawvideo', '-pix_fmt', 'rgba', 'pipe:1',
+    ], ['ignore', 'pipe', 'pipe'])
+    procs.push(input)
+    let stream = input.proc.stdout
+
+    for (const seg of rest) {
+      if (seg.type === 'js') {
+        const kernels = seg.ops.map((op) => makeKernel(seg.inW, seg.inH, fps, op)).filter(Boolean)
+        const wt = new KernelTransform(seg.inW, seg.inH, kernels)
+        transforms.push(wt)
+        stream = stream.pipe(wt)
+      } else {
+        const mid = runProcess([
+          '-nostdin', '-hide_banner', '-loglevel', 'error',
+          '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${seg.inW}x${seg.inH}`, '-r', fpsStr, '-i', 'pipe:0',
+          '-filter_complex', `[0:v]${wrapFilter(seg.filter)}[vout]`, '-map', '[vout]',
+          '-fps_mode', 'passthrough', '-f', 'rawvideo', '-pix_fmt', 'rgba', 'pipe:1',
+        ], ['pipe', 'pipe', 'pipe'])
+        procs.push(mid)
+        mid.proc.stdin.on('error', () => {})
+        stream.pipe(mid.proc.stdin)
+        stream = mid.proc.stdout
+      }
+    }
+
+    const lastW = rest.length > 0 ? rest[rest.length - 1].outW : (headFf ? headFf.outW : startW)
+    const lastH = rest.length > 0 ? rest[rest.length - 1].outH : (headFf ? headFf.outH : startH)
+    const encodeFilter = tailFf
+      ? `${wrapFilter(tailFf.filter)},pad=ceil(iw/2)*2:ceil(ih/2)*2`
+      : 'pad=ceil(iw/2)*2:ceil(ih/2)*2'
+
+    const outArgs = [
+      '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
+      '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${lastW}x${lastH}`, '-r', fpsStr, '-i', 'pipe:0',
+    ]
+    if (audioFile) {
+      outArgs.push('-i', audioFile, '-map', '0:v:0', '-map', '1:a:0')
+    }
+    outArgs.push('-vf', encodeFilter)
+    if (format === 'webm') {
+      outArgs.push('-c:v', 'libvpx-vp9', '-deadline', 'good', '-cpu-used', vp9CpuUsed, '-row-mt', '1', '-pix_fmt', 'yuv420p', '-r', fpsStr)
+      if (audioFile) {
+        outArgs.push('-c:a', 'libopus', '-b:a', '128k', '-af', 'aresample=async=1:first_pts=0')
+      }
+    } else {
+      outArgs.push('-c:v', 'libx264', '-preset', x264Preset, '-pix_fmt', 'yuv420p', '-r', fpsStr)
+      if (audioFile) {
+        outArgs.push('-c:a', 'aac', '-b:a', '192k', '-af', 'aresample=async=1:first_pts=0')
+      }
+      outArgs.push('-movflags', '+faststart')
+    }
+    outArgs.push(outFile)
+
+    const output = runProcess(outArgs, ['pipe', 'ignore', 'pipe'])
+    procs.push(output)
+    output.proc.stdin.on('error', () => {})
+    stream.pipe(output.proc.stdin)
+
+    await new Promise((resolve, reject) => {
+      let remaining = procs.length
+      let failed = false
+      const fail = (err) => {
+        if (failed) return
+        failed = true
+        for (const child of children) {
+          try { child.kill('SIGKILL') } catch {}
+        }
+        reject(err)
+      }
+      for (const p of procs) {
+        p.proc.on('error', fail)
+        p.proc.on('close', (code) => {
+          remaining--
+          if (code !== 0) {
+            fail(new Error(`ffmpeg exited with ${code}: ${p.getStderr().trim()}`))
+          } else if (remaining === 0 && !failed) {
+            resolve()
+          }
+        })
+      }
+      for (const wt of transforms) {
+        wt.on('error', fail)
+      }
+    })
+  } catch (err) {
+    for (const child of children) {
+      try { child.kill('SIGKILL') } catch {}
+    }
+    // Wait for killed ffmpeg processes to exit so the partial output file is unlocked before unlinking.
+    await Promise.all([...children].map((child) =>
+      child.exitCode !== null || child.signalCode !== null
+        ? Promise.resolve()
+        : new Promise((resolve) => child.once('close', resolve))
+    ))
+    try { fs.rmSync(outFile, { force: true }) } catch {}
+    throw err
+  }
+}
+
 async function main() {
+  if (process.argv[2] === '--stream-video') {
+    const specPath = process.argv[3]
+    if (!specPath) throw new Error('Usage: vegaswave.mjs --stream-video <spec-file>')
+    const spec = parseStreamVideoSpec(specPath)
+    await runDirectVideoPipeline(spec)
+    return
+  }
   const specPath = process.argv[2]
   if (!specPath) throw new Error('Usage: vegaswave.mjs <spec-file>')
   const { inDir, outDir, fps, count, startW, startH, segments } = parseSpec(specPath)

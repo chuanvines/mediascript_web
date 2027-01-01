@@ -2900,7 +2900,9 @@ cmd_reexport() {
   work="$(mktemp -d "$TMP_DIR/reexport.XXXXXX")"
   all_frames="$work/frames"; list="$work/audio.txt"
   mkdir -p "$all_frames"; : > "$list"
-  bake_timeline "$key"
+  # Only the first DURATION seconds take part in the first pass; trim before
+  # running CODE so the source clip is not processed in full just to be cut.
+  trim_end "$key" "$duration"
 
   for (( power = 1; power <= powers; power++ )); do
     LOOP_DEPTH=$((LOOP_DEPTH + 1))

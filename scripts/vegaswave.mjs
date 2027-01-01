@@ -229,9 +229,169 @@ function makeImplodeKernel(W, H, amount) {
   }
 }
 
+// ImageMagick pinchpunch -fx coordinate map, sampled bilinearly with virtual-pixel
+// black. The coordinate map only depends on the image size and parameters, so it is
+// cached and reused across frames and reexport passes.
+const pinchCoordinateCache = new Map()
+
+function pinchCoordinates(W, H, intensity, px, py, pxs, pys) {
+  const cacheKey = `${W}x${H}:${intensity}:${px}:${py}:${pxs}:${pys}`
+  const cached = pinchCoordinateCache.get(cacheKey)
+  if (cached) return cached
+  if (pinchCoordinateCache.size >= 4) pinchCoordinateCache.clear()
+
+  const cx = W * px, cy = H * py
+  const rx = W * pxs / 2, ry = H * pys / 2
+  const amt = -intensity, coeff = amt + amt / 10
+  const stride = W * 4
+
+  let count = 0
+  if (coeff !== 0) {
+    for (let y = 0; y < H; y++) {
+      const dy = (y - cy) / ry
+      for (let x = 0; x < W; x++) {
+        const dx = (x - cx) / rx
+        const dist = Math.hypot(dx, dy)
+        if (!(dist < 1)) continue
+        const sc = 1 - coeff * Math.pow(1 - dist, 1.5)
+        if (sc === 1) continue
+        const ox = cx + dx * sc * rx, oy = cy + dy * sc * ry
+        if (ox === x && oy === y) continue
+        count++
+      }
+    }
+  }
+
+  const fullOut = new Int32Array(count)
+  const fullTaps = new Int32Array(count * 4)
+  const fullW = new Float64Array(count * 4)
+  let fullCount = 0
+  const edgeOut = [], edgeTaps = [], edgeW = []
+
+  for (let y = 0; y < H && count > 0; y++) {
+    const dy = (y - cy) / ry
+    for (let x = 0; x < W; x++) {
+      const dx = (x - cx) / rx
+      const dist = Math.hypot(dx, dy)
+      if (!(dist < 1)) continue
+      const sc = 1 - coeff * Math.pow(1 - dist, 1.5)
+      if (sc === 1) continue
+      const ox = cx + dx * sc * rx, oy = cy + dy * sc * ry
+      if (ox === x && oy === y) continue
+
+      const x0 = Math.floor(ox), y0 = Math.floor(oy)
+      const fx = ox - x0, fy = oy - y0
+      const ws = (1 - fx) * (1 - fy) + fx * (1 - fy) + (1 - fx) * fy + fx * fy
+      const inv = ws !== 0 ? 1 / ws : 1
+      const w00 = (1 - fx) * (1 - fy) * inv, w10 = fx * (1 - fy) * inv
+      const w01 = (1 - fx) * fy * inv, w11 = fx * fy * inv
+      const tx0 = x0, tx1 = x0 + 1, ty0 = y0, ty1 = y0 + 1
+      const inX0 = tx0 >= 0 && tx0 < W, inX1 = tx1 >= 0 && tx1 < W
+      const inY0 = ty0 >= 0 && ty0 < H, inY1 = ty1 >= 0 && ty1 < H
+      let p00 = inX0 && inY0 ? ty0 * stride + (tx0 << 2) : -1
+      let p10 = inX1 && inY0 ? ty0 * stride + (tx1 << 2) : -1
+      let p01 = inX0 && inY1 ? ty1 * stride + (tx0 << 2) : -1
+      let p11 = inX1 && inY1 ? ty1 * stride + (tx1 << 2) : -1
+      let edge = false
+      if (p00 < 0) { if (w00 !== 0) edge = true; else p00 = 0 }
+      if (p10 < 0) { if (w10 !== 0) edge = true; else p10 = 0 }
+      if (p01 < 0) { if (w01 !== 0) edge = true; else p01 = 0 }
+      if (p11 < 0) { if (w11 !== 0) edge = true; else p11 = 0 }
+      const o = (y * W + x) << 2
+      if (!edge) {
+        const k = fullCount++
+        fullOut[k] = o
+        fullTaps[k * 4] = p00
+        fullTaps[k * 4 + 1] = p10
+        fullTaps[k * 4 + 2] = p01
+        fullTaps[k * 4 + 3] = p11
+        fullW[k * 4] = w00
+        fullW[k * 4 + 1] = w10
+        fullW[k * 4 + 2] = w01
+        fullW[k * 4 + 3] = w11
+      } else {
+        edgeOut.push(o)
+        edgeTaps.push(p00, p10, p01, p11)
+        edgeW.push(w00, w10, w01, w11)
+      }
+    }
+  }
+
+  const plan = {
+    fullCount,
+    fullOut,
+    fullTaps,
+    fullW,
+    edgeCount: edgeOut.length,
+    edgeOut: Int32Array.from(edgeOut),
+    edgeTaps: Int32Array.from(edgeTaps),
+    edgeW: Float64Array.from(edgeW),
+  }
+  pinchCoordinateCache.set(cacheKey, plan)
+  return plan
+}
+
+function makePinchKernel(W, H, params) {
+  const [intensity, px, py, pxs, pys] = params
+  const {
+    fullCount, fullOut, fullTaps, fullW,
+    edgeCount, edgeOut, edgeTaps, edgeW,
+  } = pinchCoordinates(W, H, intensity, px, py, pxs, pys)
+  return function applyPinch(src, dst) {
+    dst.set(src)
+    for (let k = 0; k < fullCount; k++) {
+      const o = fullOut[k], t = k * 4
+      const p00 = fullTaps[t], p10 = fullTaps[t + 1], p01 = fullTaps[t + 2], p11 = fullTaps[t + 3]
+      const w00 = fullW[t], w10 = fullW[t + 1], w01 = fullW[t + 2], w11 = fullW[t + 3]
+      const a00 = src[p00 + 3], a10 = src[p10 + 3], a01 = src[p01 + 3], a11 = src[p11 + 3]
+      if ((a00 & a10 & a01 & a11) === 255) {
+        dst[o] = Math.round(src[p00] * w00 + src[p10] * w10 + src[p01] * w01 + src[p11] * w11)
+        dst[o + 1] = Math.round(src[p00 + 1] * w00 + src[p10 + 1] * w10 + src[p01 + 1] * w01 + src[p11 + 1] * w11)
+        dst[o + 2] = Math.round(src[p00 + 2] * w00 + src[p10 + 2] * w10 + src[p01 + 2] * w01 + src[p11 + 2] * w11)
+        dst[o + 3] = 255
+      } else {
+        const f00 = a00 / 255, f10 = a10 / 255, f01 = a01 / 255, f11 = a11 / 255
+        const pa = w00 * f00 + w10 * f10 + w01 * f01 + w11 * f11
+        if (pa <= 0) {
+          dst[o] = dst[o + 1] = dst[o + 2] = dst[o + 3] = 0
+        } else {
+          dst[o] = Math.round((src[p00] * f00 * w00 + src[p10] * f10 * w10 + src[p01] * f01 * w01 + src[p11] * f11 * w11) / pa)
+          dst[o + 1] = Math.round((src[p00 + 1] * f00 * w00 + src[p10 + 1] * f10 * w10 + src[p01 + 1] * f01 * w01 + src[p11 + 1] * f11 * w11) / pa)
+          dst[o + 2] = Math.round((src[p00 + 2] * f00 * w00 + src[p10 + 2] * f10 * w10 + src[p01 + 2] * f01 * w01 + src[p11 + 2] * f11 * w11) / pa)
+          dst[o + 3] = Math.round(pa * 255)
+        }
+      }
+    }
+    for (let k = 0; k < edgeCount; k++) {
+      const o = edgeOut[k], t = k * 4
+      let pr = 0, pg = 0, pb = 0, pa = 0
+      for (let s = 0; s < 4; s++) {
+        const w = edgeW[t + s]
+        if (w === 0) continue
+        const p = edgeTaps[t + s]
+        if (p < 0) { pa += w; continue }
+        const a = src[p + 3] / 255
+        pr += w * src[p] * a
+        pg += w * src[p + 1] * a
+        pb += w * src[p + 2] * a
+        pa += w * a
+      }
+      if (pa <= 0) {
+        dst[o] = dst[o + 1] = dst[o + 2] = dst[o + 3] = 0
+      } else {
+        dst[o] = Math.round(pr / pa)
+        dst[o + 1] = Math.round(pg / pa)
+        dst[o + 2] = Math.round(pb / pa)
+        dst[o + 3] = Math.round(pa * 255)
+      }
+    }
+  }
+}
+
 function makeKernel(W, H, fps, op) {
   if (op.kind === 'vw') return makeWaveKernel(W, H, fps, op.params)
   if (op.kind === 'im') return makeImplodeKernel(W, H, op.amount)
+  if (op.kind === 'pp') return makePinchKernel(W, H, op.params)
   return null
 }
 
@@ -326,6 +486,17 @@ function parseSpec(specPath) {
       const last = segments[segments.length - 1]
       if (last && last.type === 'js') last.ops.push({ kind: 'im', amount })
       else segments.push({ type: 'js', ops: [{ kind: 'im', amount }] })
+    } else if (cols[0] === 'pp') {
+      const params = cols.slice(1, 6).map(Number)
+      if (params.length !== 5 || params.some((v) => !Number.isFinite(v)) ||
+          params[1] < 0 || params[1] > 1 || params[2] < 0 || params[2] > 1 ||
+          params[3] <= 0 || params[4] <= 0) {
+        throw new Error('Invalid pinchpunch parameters in spec')
+      }
+      if (params[0] === 0) continue
+      const last = segments[segments.length - 1]
+      if (last && last.type === 'js') last.ops.push({ kind: 'pp', params })
+      else segments.push({ type: 'js', ops: [{ kind: 'pp', params }] })
     } else if (cols[0] === 'snap') {
       segments.push({ type: 'snap' })
     }

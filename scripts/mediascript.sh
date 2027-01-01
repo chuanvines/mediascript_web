@@ -314,7 +314,12 @@ cmd_multipitch() {
 
   local work; work="$(mktemp -d "$TMP_DIR/${key}_multipitch.XXXXXX")"
   local pcm="$work/input.wav"
-  ffmpeg -nostdin -hide_banner -loglevel error -y -i "$input" -map 0:a:0 -af aresample=async=1:first_pts=0 -c:a pcm_s16le "$pcm"
+  # Audio produced by MediaScript itself is already PCM WAV; avoid re-decoding it.
+  if [[ "$input" != *.wav ]]; then
+    ffmpeg -nostdin -hide_banner -loglevel error -y -i "$input" -map 0:a:0 -af aresample=async=1:first_pts=0 -c:a pcm_s16le "$pcm"
+  else
+    pcm="$input"
+  fi
   local samples
   samples="$(ffprobe -v error -select_streams a:0 -show_entries stream=duration_ts -of csv=p=0 "$pcm")"
 
@@ -351,16 +356,16 @@ cmd_multipitch() {
   done
   graph+="${labels}amix=inputs=$n:normalize=0:duration=longest,apad,atrim=end_sample=${samples}[o]"
   local mix="$work/mix.wav" out="$TMP_DIR/${key}_multipitch_${RANDOM}${RANDOM}.wav"
-  ffmpeg -nostdin -hide_banner -loglevel error -y "${inputs[@]}" -filter_complex "$graph" -map "[o]" -c:a pcm_f32le "$mix"
-
-  # NORMALIZE only ever turns the mix down, to just under full scale.
-  local gain=1
   if [[ "$normalize" == true ]]; then
-    local peak
+    ffmpeg -nostdin -hide_banner -loglevel error -y "${inputs[@]}" -filter_complex "$graph" -map "[o]" -c:a pcm_f32le "$mix"
+    # NORMALIZE only ever turns the mix down, to just under full scale.
+    local peak gain
     peak="$(ffmpeg -nostdin -hide_banner -i "$mix" -af astats=measure_perchannel=none -f null - 2>&1 | awk '/Peak level dB:/ { print $NF }')"
     gain="$(LC_ALL=C awk -v p="$peak" 'BEGIN { g = (p == "-inf") ? 1 : 0.999 / (10 ^ (p / 20)); printf "%.8f", (g < 1 ? g : 1) }')"
+    ffmpeg -nostdin -hide_banner -loglevel error -y -i "$mix" -af "volume=${gain}:precision=float" -c:a pcm_s16le "$out"
+  else
+    ffmpeg -nostdin -hide_banner -loglevel error -y "${inputs[@]}" -filter_complex "$graph" -map "[o]" -c:a pcm_s16le "$out"
   fi
-  ffmpeg -nostdin -hide_banner -loglevel error -y -i "$mix" -af "volume=${gain}:precision=float" -c:a pcm_s16le "$out"
   rm -rf "$work"
   MEDIA_AUDIO["$key"]="$out"
 }
@@ -572,6 +577,19 @@ queue_im() {
   fi
 }
 
+# Queue a pinchpunch frame warp into the JS frame pipeline.
+queue_pp() {
+  local key="$1" intensity="$2" x="$3" y="$4" xs="$5" ys="$6"
+  local line=$'pp\t'"${intensity}"$'\t'"${x}"$'\t'"${y}"$'\t'"${xs}"$'\t'"${ys}"
+  if [[ -z "${MEDIA_DEFERRED[$key]:-}" ]]; then
+    MEDIA_DEFERRED_W["$key"]="${MEDIA_W[$key]}"
+    MEDIA_DEFERRED_H["$key"]="${MEDIA_H[$key]}"
+    MEDIA_DEFERRED["$key"]="$line"
+  else
+    MEDIA_DEFERRED["$key"]+=$'\n'"$line"
+  fi
+}
+
 # Apply queued deferred ops for $1 to real PNG frames in one streamed pipeline.
 materialize_deferred() {
   local key="$1"
@@ -628,7 +646,7 @@ flush_all_deferred() {
 
 is_deferrable_cmd() {
   case "$1" in
-    haah|mirrorleft|waaw|mirrorright|woow|mirrortop|hooh|mirrorbottom|swaprgba|hueshiftccs|flop|flip|invert|vegaswave|explode|implode)
+    haah|mirrorleft|waaw|mirrorright|woow|mirrortop|hooh|mirrorbottom|swaprgba|hueshiftccs|flop|flip|invert|vegaswave|explode|implode|pinchpunch)
       return 0 ;;
     *) return 1 ;;
   esac
@@ -2790,6 +2808,11 @@ cmd_pinchpunch() {
   local v
   for v in "$intensity" "$x" "$y" "$xs" "$ys"; do [[ "$v" =~ ^-?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || { echo "Error: pinchpunch parameters must be numeric." >&2; exit 1; }; done
   awk -v x="$x" -v y="$y" -v a="$xs" -v b="$ys" 'BEGIN{exit !(x>=0&&x<=1&&y>=0&&y<=1&&a>0&&b>0)}' || { echo "Error: X and Y must be 0..1; XSCALE and YSCALE must be positive." >&2; exit 1; }
+  if defer_ready "$key"; then
+    queue_pp "$key" "$intensity" "$x" "$y" "$xs" "$ys"
+    return 0
+  fi
+  materialize_deferred "$key"
   local fx
   fx="cx=w*${x}; cy=h*${y}; rx=w*${xs}/2; ry=h*${ys}/2; dx=(i-cx)/rx; dy=(j-cy)/ry; dist=hypot(dx,dy); amt=-(${intensity}); rad=1.0; norm=dist/rad; sc=(dist<rad)?(1-(amt+(amt/10))*pow(1-norm,1.5)):1; p{cx+dx*sc*rx,cy+dy*sc*ry}"
   apply_im_effect "$key" -virtual-pixel black -interpolate bilinear -fx "$fx"
@@ -2950,34 +2973,42 @@ cmd_reexport() {
   # running CODE so the source clip is not processed in full just to be cut.
   trim_end "$key" "$duration"
 
-  # Fast path: when CODE only queues per-frame JS ops (explode/implode/vegaswave),
-  # all passes can run on one streamed frame decoding instead of round-tripping
-  # PNGs between every pass. Each pass still transforms the previous pass's frame
-  # and gets its own snapshot in the joined output.
-  local fused=0
+  # Fast path: when CODE only queues per-frame JS ops (explode/implode/vegaswave/
+  # pinchpunch) plus audio multipitch, all video passes can run on one streamed
+  # frame decoding instead of round-tripping PNGs between every pass. Each pass
+  # still transforms the previous pass's frame and gets its own snapshot in the
+  # joined output; audio passes run concurrently with the frame pipeline.
+  local fused=0 audio_code="" frame_code=""
   if (( DEFER_AVAILABLE )) && [[ "${MEDIA_KIND[$key]}" == video || "${MEDIA_KIND[$key]}" == gif ]]; then
-    local only_js=1 line_code
+    local fast=1 has_frame=0 line_code line_cmd
     while IFS= read -r line_code || [[ -n "$line_code" ]]; do
       line_code="${line_code%$'\r'}"
       line_code="${line_code#"${line_code%%[![:space:]]*}"}"
       line_code="${line_code%"${line_code##*[![:space:]]}"}"
       [[ -z "$line_code" || "$line_code" == \#* ]] && continue
-      tokenize_command_line "$line_code" || { only_js=0; break; }
-      case "${PARSED_ARGS[0],,}" in
-        explode|implode|vegaswave) ;;
-        *) only_js=0; break ;;
+      tokenize_command_line "$line_code" || { fast=0; break; }
+      line_cmd="${PARSED_ARGS[0],,}"
+      case "$line_cmd" in
+        explode|implode|vegaswave|pinchpunch)
+          [[ "${PARSED_ARGS[1]:-}" == "$key" ]] || { fast=0; break; }
+          frame_code+="$line_code"$'\n'
+          has_frame=1 ;;
+        multipitch)
+          [[ "${PARSED_ARGS[1]:-}" == "$key" ]] || { fast=0; break; }
+          audio_code+="$line_code"$'\n' ;;
+        *) fast=0; break ;;
       esac
-      [[ "${PARSED_ARGS[1]:-}" == "$key" ]] || { only_js=0; break; }
     done <<< "$code"
-    [[ -n "${MEDIA_DEFERRED[$key]:-}" ]] && only_js=0
-    if (( only_js )); then
+    (( has_frame )) || fast=0
+    [[ -n "${MEDIA_DEFERRED[$key]:-}" ]] && fast=0
+    if (( fast )); then
       fused=1
       local start_count="${MEDIA_FRAME_COUNT[$key]}" start_fps="${MEDIA_FPS[$key]}"
       local start_w="${MEDIA_W[$key]}" start_h="${MEDIA_H[$key]}"
       local dk cur prev_len=0
       for (( power = 1; power <= powers; power++ )); do
         LOOP_DEPTH=$((LOOP_DEPTH + 1))
-        run_code "$code"
+        run_code "$frame_code"
         LOOP_DEPTH=$((LOOP_DEPTH - 1))
         cur="${MEDIA_DEFERRED[$key]:-}"
         if (( ${#cur} <= prev_len )) || [[ "${MEDIA_FRAME_COUNT[$key]}" != "$start_count" ]] ||
@@ -3008,11 +3039,37 @@ cmd_reexport() {
         for other in "${!MEDIA_FRAMES_DIR[@]}"; do
           [[ "$other" != "$key" && "${MEDIA_FRAMES_DIR[$other]}" == "$other_dir" ]] && { consume=0; break; }
         done
-        if ! VEGASWAVE_CONSUME_INPUT="$consume" "$NODE_BIN" "$VEGASWAVE_HELPER" "$spec"; then
-          rm -f -- "$spec"
-          echo "Error: reexport pipeline failed for '$key'." >&2; exit 1
+        VEGASWAVE_CONSUME_INPUT="$consume" "$NODE_BIN" "$VEGASWAVE_HELPER" "$spec" &
+        local helper_pid=$! helper_status=0 audio_failed=0
+        if [[ -n "$audio_code" ]]; then
+          (
+            local a_power audio_source audio_absolute
+            for (( a_power = 1; a_power <= powers; a_power++ )); do
+              LOOP_DEPTH=$((LOOP_DEPTH + 1))
+              run_code "$audio_code"
+              LOOP_DEPTH=$((LOOP_DEPTH - 1))
+              audio_source="${MEDIA_AUDIO[$key]:-}"
+              [[ -s "$audio_source" ]] || { echo "Error: reexport audio snapshot is missing for power $a_power." >&2; exit 1; }
+              audio_absolute="$(cd "$(dirname "$audio_source")" && pwd)/$(basename "$audio_source")"
+              ln -s -- "$audio_absolute" "$work/part_$a_power.wav"
+              echo "file 'part_$a_power.wav'" >> "$list"
+              echo "reexport: audio power $a_power/$powers done" >&2
+            done
+          ) || audio_failed=1
+        fi
+        if (( audio_failed )); then
+          kill "$helper_pid" 2>/dev/null || true
+          wait "$helper_pid" 2>/dev/null || true
+        else
+          wait "$helper_pid" || helper_status=$?
         fi
         rm -f -- "$spec"
+        if (( audio_failed || helper_status != 0 )); then
+          rm -rf -- "$all_frames"
+          (( audio_failed )) && echo "Error: reexport audio processing failed for '$key'." >&2
+          (( helper_status != 0 )) && echo "Error: reexport pipeline failed for '$key'." >&2
+          exit 1
+        fi
         local produced
         produced="$(find "$all_frames" -maxdepth 1 -type f -name 'frame_*.png' | wc -l | tr -d ' ')"
         if (( produced != total )); then
@@ -3031,7 +3088,7 @@ cmd_reexport() {
         (( in_use )) || rm -rf -- "$other_dir"
         set_frames "$key" "$all_frames" "$total"
         MEDIA_DURATION["$key"]="$(LC_ALL=C awk -v n="$total" -v f="$start_fps" 'BEGIN { printf "%.6f", n / f }')"
-        if [[ -n "${MEDIA_AUDIO[$key]:-}" ]]; then
+        if [[ -z "$audio_code" && -n "${MEDIA_AUDIO[$key]:-}" ]]; then
           local audio_source="${MEDIA_AUDIO[$key]}" audio_absolute
           [[ -s "$audio_source" ]] || { echo "Error: reexport audio snapshot is missing." >&2; exit 1; }
           audio_absolute="$(cd "$(dirname "$audio_source")" && pwd)/$(basename "$audio_source")"

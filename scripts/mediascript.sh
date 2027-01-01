@@ -16,6 +16,9 @@ set -euo pipefail
 #   magikanimated image ITERATIONS=1 SCALE=2 BOOMERANG=false
 #   hueshifthsvffmpeg image 180 1 0
 #   audioputmix clip music LONGEST=FALSE NOLOOP=FALSE
+#   audioputconcat clip music LONGEST=false LOOP=true
+#   concat clip1 clip2
+#   concatmultiple clip1 clip2 clip3 ...
 #   haah image PERCENTAGE=50   # aliases: mirrorleft, waaw, woow, hooh
 #   repeat clip 3
 #   repeatduration clip 30
@@ -472,6 +475,282 @@ cmd_audioputmix() {
   ffmpeg -nostdin -hide_banner -loglevel error -y     -i "$base_input" -i "$other_input"     -filter_complex '[0:a:0][1:a:0]amix=inputs=2:duration=longest,aresample=async=1:first_pts=0[mixed]'     -map '[mixed]' -c:a pcm_s16le "$out"
   MEDIA_AUDIO["$key"]="$out"
   MEDIA_REPLACE["$key"]="$longest $noloop"
+}
+
+probe_audio_sr() {
+  local sr
+  sr="$(ffprobe -v error -select_streams a:0 -show_entries stream=sample_rate -of csv=p=0 "$1" 2>/dev/null | head -n1)"
+  [[ "$sr" =~ ^[1-9][0-9]*$ ]] && echo "$sr" || echo 44100
+}
+
+probe_audio_channels() {
+  local ch
+  ch="$(ffprobe -v error -select_streams a:0 -show_entries stream=channels -of csv=p=0 "$1" 2>/dev/null | head -n1)"
+  [[ "$ch" =~ ^[1-9][0-9]*$ ]] && echo "$ch" || echo 2
+}
+
+channel_layout_for() {
+  case "${1:-2}" in
+    1) echo mono ;;
+    2) echo stereo ;;
+    3) echo 2.1 ;;
+    4) echo quad ;;
+    6) echo 5.1 ;;
+    8) echo 7.1 ;;
+    *) echo stereo ;;
+  esac
+}
+
+# audioputconcat MEDIA_KEY MEDIA_KEY_2 [LONGEST=false] [LOOP=true]
+cmd_audioputconcat() {
+  local key="${1:?audioputconcat requires MEDIA_KEY}"
+  local other="${2:?audioputconcat requires MEDIA_KEY_2}"
+  shift 2
+  [[ -n "${MEDIA_SVG[$key]+x}" ]] || { echo "Error: unknown MEDIA_KEY '$key'" >&2; exit 1; }
+  [[ -n "${MEDIA_SVG[$other]+x}" ]] || { echo "Error: unknown MEDIA_KEY_2 '$other'" >&2; exit 1; }
+  case "${MEDIA_KIND[$key]:-image}" in
+    video|gif|audio) ;;
+    *) echo "Error: MEDIA_KEY '$key' must be a video, GIF, or audio." >&2; exit 1 ;;
+  esac
+  command -v ffmpeg >/dev/null 2>&1 || { echo "Error: ffmpeg is required for audioputconcat." >&2; exit 1; }
+  command -v ffprobe >/dev/null 2>&1 || { echo "Error: ffprobe is required for audioputconcat." >&2; exit 1; }
+
+  (( $# <= 2 )) || { echo "Error: audioputconcat takes at most LONGEST and LOOP (true or false)." >&2; exit 1; }
+  local longest=0 loop=1 opt value position=0 name
+  for opt in "$@"; do
+    position=$((position + 1))
+    value="${opt,,}"
+    case "$value" in
+      longest=*) name=longest ;;
+      loop=*)    name=loop ;;
+      *) if (( position == 1 )); then name=longest; else name=loop; fi ;;
+    esac
+    case "${value#*=}" in
+      true)  value=1 ;;
+      false) value=0 ;;
+      *) echo "Error: ${name^^} must be true or false (got '$opt')." >&2; exit 1 ;;
+    esac
+    printf -v "$name" '%s' "$value"
+  done
+
+  local base_input="${MEDIA_AUDIO[$key]:-${MEDIA_SOURCE[$key]:-}}"
+  local other_input="${MEDIA_AUDIO[$other]:-${MEDIA_SOURCE[$other]:-}}"
+  [[ -n "$base_input" ]] && has_audio "$base_input" || {
+    echo "Error: MEDIA_KEY '$key' has no existing audio track to concat." >&2; exit 1;
+  }
+  [[ -n "$other_input" ]] && has_audio "$other_input" || {
+    echo "Error: MEDIA_KEY_2 '$other' has no audio track." >&2; exit 1;
+  }
+
+  local sr ch layout out
+  sr="$(probe_audio_sr "$base_input")"
+  ch="$(probe_audio_channels "$base_input")"
+  layout="$(channel_layout_for "$ch")"
+  out="$TMP_DIR/${key}_aconcat_${RANDOM}${RANDOM}.wav"
+
+  ffmpeg -nostdin -hide_banner -loglevel error -y \
+    -i "$base_input" -i "$other_input" \
+    -filter_complex "[0:a:0]aresample=async=1:first_pts=0,aformat=sample_fmts=s16:sample_rates=${sr}:channel_layouts=${layout}[a0];[1:a:0]aresample=async=1:first_pts=0,aformat=sample_fmts=s16:sample_rates=${sr}:channel_layouts=${layout}[a1];[a0][a1]concat=n=2:v=0:a=1[out]" \
+    -map '[out]' -c:a pcm_s16le "$out"
+
+  MEDIA_AUDIO["$key"]="$out"
+  if [[ "${MEDIA_KIND[$key]}" == video || "${MEDIA_KIND[$key]}" == gif ]]; then
+    local noloop=$(( 1 - loop ))
+    MEDIA_REPLACE["$key"]="$longest $noloop"
+  fi
+}
+
+# concatmultiple MEDIA_KEY MEDIA_KEY_2 [MEDIA_KEY_3 ...]
+# Plays several media one after another in a single pass. Mutates the first MEDIA_KEY.
+cmd_concatmultiple() {
+  (( $# >= 2 )) || { echo "Error: concatmultiple requires at least 2 MEDIA_KEYs." >&2; exit 1; }
+  local -a keys=("$@")
+  local dst="${keys[0]}" k
+  for k in "${keys[@]}"; do
+    [[ -n "${MEDIA_SVG[$k]+x}" ]] || { echo "Error: unknown MEDIA_KEY '$k'" >&2; exit 1; }
+  done
+  command -v ffmpeg >/dev/null 2>&1 || { echo "Error: ffmpeg is required for concatmultiple." >&2; exit 1; }
+  command -v ffprobe >/dev/null 2>&1 || { echo "Error: ffprobe is required for concatmultiple." >&2; exit 1; }
+
+  # Classify audio vs visual and forbid mixing them.
+  local has_audio_kind=0 has_visual_kind=0 all_gif_or_img=1
+  for k in "${keys[@]}"; do
+    case "${MEDIA_KIND[$k]:-image}" in
+      audio) has_audio_kind=1 ;;
+      gif|image) has_visual_kind=1 ;;
+      video) has_visual_kind=1; all_gif_or_img=0 ;;
+      *) has_visual_kind=1; all_gif_or_img=0 ;;
+    esac
+  done
+  if (( has_audio_kind && has_visual_kind )); then
+    echo "Error: cannot concatenate audio-only media with video, GIF, or image media." >&2
+    exit 1
+  fi
+
+  # Bake each unique key once so repeated references like "concat a a" stay consistent.
+  local -A baked=()
+  for k in "${keys[@]}"; do
+    [[ -n "${baked[$k]+x}" ]] && continue
+    baked["$k"]=1
+    if [[ "${MEDIA_KIND[$k]:-image}" != image ]]; then
+      bake_timeline "$k"
+    fi
+  done
+
+  if (( has_audio_kind )); then
+    local -a inputs=()
+    local graph="" labels="" i n=${#keys[@]} src sr="" ch="" layout=""
+    for (( i = 0; i < n; i++ )); do
+      k="${keys[$i]}"
+      src="${MEDIA_AUDIO[$k]:-${MEDIA_SOURCE[$k]:-}}"
+      [[ -n "$src" ]] && has_audio "$src" || { echo "Error: '$k' has no audio to concatenate." >&2; exit 1; }
+      if [[ -z "$sr" ]]; then
+        sr="$(probe_audio_sr "$src")"
+        ch="$(probe_audio_channels "$src")"
+        layout="$(channel_layout_for "$ch")"
+      fi
+      inputs+=(-i "$src")
+      graph+="[$i:a:0]aresample=async=1:first_pts=0,aformat=sample_fmts=s16:sample_rates=${sr}:channel_layouts=${layout}[a$i];"
+      labels+="[a$i]"
+    done
+    graph+="${labels}concat=n=${n}:v=0:a=1[out]"
+    local out_wav="$TMP_DIR/${dst}_concat_${RANDOM}${RANDOM}.wav"
+    ffmpeg -nostdin -hide_banner -loglevel error -y "${inputs[@]}" \
+      -filter_complex "$graph" -map '[out]' -c:a pcm_s16le "$out_wav"
+    unset 'MEDIA_AUDIO[$dst]' 'MEDIA_REPLACE[$dst]' 'MEDIA_REPEAT_COUNT[$dst]' 'MEDIA_REPEAT_DURATION[$dst]' 'MEDIA_STREAM_VIDEO[$dst]'
+    MEDIA_KIND["$dst"]="audio"
+    MEDIA_SOURCE["$dst"]="$out_wav"
+    MEDIA_SVG["$dst"]=""
+    MEDIA_W["$dst"]=0
+    MEDIA_H["$dst"]=0
+    return 0
+  fi
+
+  # Snapshot each key's visual metadata and audio source before overwriting $dst.
+  local target_w="${MEDIA_W[$dst]}" target_h="${MEDIA_H[$dst]}" target_fps=""
+  local -a clip_kind=() clip_w=() clip_h=() clip_fps=() clip_dir=() clip_count=() clip_layer=() clip_audio=()
+  local any_audio=0 sr="" ch="" layout="" a_src=""
+  local i n=${#keys[@]}
+  for (( i = 0; i < n; i++ )); do
+    k="${keys[$i]}"
+    clip_kind+=("${MEDIA_KIND[$k]:-image}")
+    clip_w+=("${MEDIA_W[$k]}")
+    clip_h+=("${MEDIA_H[$k]}")
+    clip_fps+=("${MEDIA_FPS[$k]:-25}")
+    clip_dir+=("${MEDIA_FRAMES_DIR[$k]:-}")
+    clip_count+=("${MEDIA_FRAME_COUNT[$k]:-1}")
+    clip_layer+=("${MEDIA_LAYER[$k]:-}")
+    if [[ -z "$target_fps" && ( "${MEDIA_KIND[$k]:-image}" == video || "${MEDIA_KIND[$k]:-image}" == gif ) ]]; then
+      target_fps="${MEDIA_FPS[$k]:-25}"
+    fi
+    a_src="${MEDIA_AUDIO[$k]:-${MEDIA_SOURCE[$k]:-}}"
+    if [[ -n "$a_src" ]] && has_audio "$a_src"; then
+      clip_audio+=("$a_src")
+      any_audio=1
+      if [[ -z "$sr" ]]; then
+        sr="$(probe_audio_sr "$a_src")"
+        ch="$(probe_audio_channels "$a_src")"
+        layout="$(channel_layout_for "$ch")"
+      fi
+    else
+      clip_audio+=("")
+    fi
+  done
+  [[ -n "$target_fps" ]] || target_fps=25
+
+  local out_frames total=0
+  out_frames="$(mktemp -d "$TMP_DIR/${dst}_concat_frames.XXXXXX")"
+  local -a clip_durations=()
+  local j src_dir src_count norm_dir norm_count same_dims same_fps f
+  for (( i = 0; i < n; i++ )); do
+    if [[ "${clip_kind[$i]}" == image ]]; then
+      [[ -n "${clip_layer[$i]}" && -s "${clip_layer[$i]}" ]] || {
+        echo "Error: unknown or empty image layer for '${keys[$i]}'." >&2; exit 1;
+      }
+      total=$(( total + 1 ))
+      if (( clip_w[i] == target_w && clip_h[i] == target_h )); then
+        fast_copy "${clip_layer[$i]}" "$(printf '%s/frame_%06d.png' "$out_frames" "$total")"
+      else
+        ffmpeg -nostdin -hide_banner -loglevel error -y -i "${clip_layer[$i]}" \
+          -vf "format=rgba,scale=${target_w}:${target_h}:force_original_aspect_ratio=decrease,pad=${target_w}:${target_h}:(ow-iw)/2:(oh-ih)/2:color=black@0" \
+          -frames:v 1 "$(printf '%s/frame_%06d.png' "$out_frames" "$total")"
+      fi
+      clip_durations+=("$(LC_ALL=C awk -v f="$target_fps" 'BEGIN { printf "%.9f", 1 / f }')")
+      continue
+    fi
+
+    src_dir="${clip_dir[$i]}"
+    src_count="${clip_count[$i]}"
+    same_dims=0; same_fps=0
+    (( clip_w[i] == target_w && clip_h[i] == target_h )) && same_dims=1
+    LC_ALL=C awk -v a="${clip_fps[$i]}" -v b="$target_fps" 'BEGIN { d = a - b; if (d < 0) d = -d; exit !(d <= 0.05) }' && same_fps=1
+
+    if (( same_dims && same_fps )); then
+      for (( j = 1; j <= src_count; j++ )); do
+        total=$(( total + 1 ))
+        fast_copy "$(printf '%s/frame_%06d.png' "$src_dir" "$j")" "$(printf '%s/frame_%06d.png' "$out_frames" "$total")"
+      done
+      norm_count="$src_count"
+    else
+      norm_dir="$(mktemp -d "$TMP_DIR/${dst}_norm_${i}.XXXXXX")"
+      ffmpeg -nostdin -hide_banner -loglevel error -y \
+        -framerate "${clip_fps[$i]}" -start_number 1 -i "$src_dir/frame_%06d.png" \
+        -vf "fps=${target_fps},format=rgba,scale=${target_w}:${target_h}:force_original_aspect_ratio=decrease,pad=${target_w}:${target_h}:(ow-iw)/2:(oh-ih)/2:color=black@0" \
+        -fps_mode cfr -start_number 1 -compression_level 1 -pred paeth "$norm_dir/frame_%06d.png"
+      norm_count="$(find "$norm_dir" -maxdepth 1 -type f -name 'frame_*.png' | wc -l | tr -d ' ')"
+      (( norm_count > 0 )) || { rm -rf -- "$norm_dir"; echo "Error: failed to normalize frames for '${keys[$i]}'." >&2; exit 1; }
+      for (( j = 1; j <= norm_count; j++ )); do
+        total=$(( total + 1 ))
+        mv -f -- "$(printf '%s/frame_%06d.png' "$norm_dir" "$j")" "$(printf '%s/frame_%06d.png' "$out_frames" "$total")"
+      done
+      rm -rf -- "$norm_dir"
+    fi
+    clip_durations+=("$(LC_ALL=C awk -v c="$norm_count" -v f="$target_fps" 'BEGIN { printf "%.9f", c / f }')")
+  done
+
+  local out_audio=""
+  if (( any_audio )); then
+    local -a a_inputs=()
+    local a_graph="" a_labels="" in_idx=0 samples
+    for (( i = 0; i < n; i++ )); do
+      samples="$(LC_ALL=C awk -v d="${clip_durations[$i]}" -v r="$sr" 'BEGIN { n = int(d * r + 0.5); print (n < 1 ? 1 : n) }')"
+      if [[ -n "${clip_audio[$i]}" ]]; then
+        a_inputs+=(-i "${clip_audio[$i]}")
+        a_graph+="[${in_idx}:a:0]aresample=async=1:first_pts=0,aformat=sample_fmts=s16:sample_rates=${sr}:channel_layouts=${layout},apad,atrim=end_sample=${samples}[a$i];"
+        in_idx=$(( in_idx + 1 ))
+      else
+        a_graph+="anullsrc=r=${sr}:cl=${layout},atrim=end_sample=${samples}[a$i];"
+      fi
+      a_labels+="[a$i]"
+    done
+    a_graph+="${a_labels}concat=n=${n}:v=0:a=1[out]"
+    out_audio="$TMP_DIR/${dst}_concat_audio_${RANDOM}${RANDOM}.wav"
+    ffmpeg -nostdin -hide_banner -loglevel error -y "${a_inputs[@]}" \
+      -filter_complex "$a_graph" -map '[out]' -c:a pcm_s16le "$out_audio"
+  fi
+
+  local out_kind="video"
+  if [[ "${clip_kind[0]}" == gif ]] && (( all_gif_or_img )); then out_kind="gif"; fi
+
+  unset 'MEDIA_REPLACE[$dst]' 'MEDIA_REPEAT_COUNT[$dst]' 'MEDIA_REPEAT_DURATION[$dst]' 'MEDIA_STREAM_VIDEO[$dst]' 'MEDIA_SOURCE[$dst]'
+  if [[ -n "$out_audio" ]]; then
+    MEDIA_AUDIO["$dst"]="$out_audio"
+  else
+    unset 'MEDIA_AUDIO[$dst]'
+  fi
+  MEDIA_KIND["$dst"]="$out_kind"
+  MEDIA_W["$dst"]="$target_w"
+  MEDIA_H["$dst"]="$target_h"
+  MEDIA_FPS["$dst"]="$target_fps"
+  MEDIA_DURATION["$dst"]="$(LC_ALL=C awk -v c="$total" -v f="$target_fps" 'BEGIN { printf "%.6f", c / f }')"
+  set_frames "$dst" "$out_frames" "$total"
+}
+
+# concat MEDIA_KEY MEDIA_KEY_2
+# Plays MEDIA_KEY_2 after MEDIA_KEY. Mutates MEDIA_KEY.
+cmd_concat() {
+  (( $# == 2 )) || { echo "Error: concat requires MEDIA_KEY and MEDIA_KEY_2." >&2; exit 1; }
+  cmd_concatmultiple "$1" "$2"
 }
 
 # Apply pending repeat / repeatduration / audio replacement or mixing to the real frames and audio,
@@ -4198,7 +4477,7 @@ run_line() {
   local -a rest=("${PARSED_ARGS[@]:1}")
   # Picture commands cannot work on audio-only media.
   case "$cmd" in
-    load|copy|clone|reverse|seesaw|audiopitch|audiodestroy|multipitch|convert|audioputreplace|audioputmix|repeat|repeatduration|render|create) ;;
+    load|copy|clone|reverse|seesaw|audiopitch|audiodestroy|multipitch|convert|audioputreplace|audioputmix|audioputconcat|concat|concatmultiple|repeat|repeatduration|render|create) ;;
     *)
       local arg
       for arg in "${rest[@]:0:2}"; do
@@ -4210,6 +4489,9 @@ run_line() {
   case "$cmd" in
     audioputreplace) cmd_audioputreplace "${rest[@]}" ;;
     audioputmix)     cmd_audioputmix "${rest[@]}" ;;
+    audioputconcat)  cmd_audioputconcat "${rest[@]}" ;;
+    concat)          cmd_concat "${rest[@]}" ;;
+    concatmultiple)  cmd_concatmultiple "${rest[@]}" ;;
     reverse)     cmd_reverse "${rest[@]}" ;;
     seesaw)      cmd_seesaw "${rest[@]}" ;;
     wiggle)      cmd_wiggle "${rest[@]}" ;;

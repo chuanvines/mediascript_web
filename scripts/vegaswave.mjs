@@ -242,18 +242,18 @@ function pinchCoordinates(W, H, intensity, px, py, pxs, pys) {
 
   const cx = W * px, cy = H * py
   const rx = W * pxs / 2, ry = H * pys / 2
-  const amt = -intensity, coeff = amt + amt / 10
+  const amt = intensity - intensity / 10
   const stride = W * 4
 
   let count = 0
-  if (coeff !== 0) {
+  if (amt !== 0) {
     for (let y = 0; y < H; y++) {
       const dy = (y - cy) / ry
       for (let x = 0; x < W; x++) {
         const dx = (x - cx) / rx
         const dist = Math.hypot(dx, dy)
         if (!(dist < 1)) continue
-        const sc = 1 - coeff * Math.pow(1 - dist, 1.5)
+        const sc = 1 - amt * Math.pow(1 - dist, 1.5)
         if (sc === 1) continue
         const ox = cx + dx * sc * rx, oy = cy + dy * sc * ry
         if (ox === x && oy === y) continue
@@ -274,7 +274,7 @@ function pinchCoordinates(W, H, intensity, px, py, pxs, pys) {
       const dx = (x - cx) / rx
       const dist = Math.hypot(dx, dy)
       if (!(dist < 1)) continue
-      const sc = 1 - coeff * Math.pow(1 - dist, 1.5)
+      const sc = 1 - amt * Math.pow(1 - dist, 1.5)
       if (sc === 1) continue
       const ox = cx + dx * sc * rx, oy = cy + dy * sc * ry
       if (ox === x && oy === y) continue

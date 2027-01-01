@@ -2814,7 +2814,7 @@ cmd_pinchpunch() {
   fi
   materialize_deferred "$key"
   local fx
-  fx="cx=w*${x}; cy=h*${y}; rx=w*${xs}/2; ry=h*${ys}/2; dx=(i-cx)/rx; dy=(j-cy)/ry; dist=hypot(dx,dy); amt=-(${intensity}); rad=1.0; norm=dist/rad; sc=(dist<rad)?(1-(amt+(amt/10))*pow(1-norm,1.5)):1; p{cx+dx*sc*rx,cy+dy*sc*ry}"
+  fx="cx=w*${x}; cy=h*${y}; rx=w*${xs}/2; ry=h*${ys}/2; dx=(i-cx)/rx; dy=(j-cy)/ry; dist=hypot(dx,dy); amt=(${intensity}-(${intensity}/10)); rad=1.0; norm=dist/rad; sc=(dist<rad)?(1-amt*pow(1-norm,1.5)):1; p{cx+dx*sc*rx,cy+dy*sc*ry}"
   apply_im_effect "$key" -virtual-pixel black -interpolate bilinear -fx "$fx"
 }
 

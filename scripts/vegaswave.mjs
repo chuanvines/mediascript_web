@@ -451,22 +451,29 @@ function makeHsvKernel(hueDeg, satPct, valPct) {
   }
 }
 
-const LIGHTRAYS_OFFSETS = [0.025, 0.05, 0.075, 0.1, 0.125, 0.15, 0.175, 0.2]
+// Sony VEGAS-style radial Light Rays: highlight-gated bright pass on a reduced
+// grid, 3-pass overlapping radial zoom blur (smooth exponential tail with no
+// stepped ghosts), and Screen compositing so darks and midtones stay clean.
+const LIGHTRAYS_PASSES = [
+  { offsets: [0, 0.010, 0.020, 0.030], weights: [0.38, 0.28, 0.20, 0.14] },
+  { offsets: [0, 0.028, 0.056, 0.084], weights: [0.39, 0.28, 0.20, 0.13] },
+  { offsets: [0, 0.060, 0.120], weights: [0.50, 0.31, 0.19] },
+]
 const LIGHTRAYS_GRID = 2
 const LIGHTRAYS_LUT_SIZE = 4096
+const LIGHTRAYS_WHITE_LIFT = 0.25
 const lightraysPlanCache = new Map()
 
-function makeLightraysMap(size, step, srcW, center, offset) {
-  const count = Math.ceil((size - 1) / step) + 1
-  const i0 = new Int32Array(count), i1 = new Int32Array(count)
-  const w0 = new Float32Array(count), w1 = new Float32Array(count)
+function makeLightraysMap(size, center, offset) {
+  const i0 = new Int32Array(size), i1 = new Int32Array(size)
+  const w0 = new Float32Array(size), w1 = new Float32Array(size)
   const s = 1 - offset
-  for (let g = 0; g < count; g++) {
-    const tx = (g * step) * s + center * offset
+  for (let g = 0; g < size; g++) {
+    const tx = g * s + center * offset
     const it = Math.floor(tx)
     const f = tx - it
-    const a = it < 0 ? 0 : (it >= srcW ? srcW - 1 : it)
-    const b = it + 1 < 0 ? 0 : (it + 1 >= srcW ? srcW - 1 : it + 1)
+    const a = it < 0 ? 0 : (it >= size ? size - 1 : it)
+    const b = it + 1 < 0 ? 0 : (it + 1 >= size ? size - 1 : it + 1)
     i0[g] = a; i1[g] = b
     w1[g] = f; w0[g] = 1 - f
   }
@@ -499,115 +506,136 @@ function makeLightraysPlan(W, H) {
   const GW = Math.ceil((W - 1) / step) + 1
   const GH = Math.ceil((H - 1) / step) + 1
   const gridN = GW * GH
-  const N = W * H
-  const maxWork = Math.max(H * GW, GH * W)
+  const cx = (W / 2) / step
+  const cy = (H / 2) / step
 
-  const specs = LIGHTRAYS_OFFSETS.map((offset) => {
-    const x = makeLightraysMap(W, step, W, W / 2, offset)
-    const y = makeLightraysMap(H, step, H, H / 2, offset)
-    return {
-      x0: x.i0, x1: x.i1, xw0: x.w0, xw1: x.w1,
-      y0: y.i0, y1: y.i1, yw0: y.w0, yw1: y.w1,
-    }
-  })
+  const passes = LIGHTRAYS_PASSES.map(({ offsets, weights }) => ({
+    taps: offsets.map((offset, k) => {
+      const x = makeLightraysMap(GW, cx, offset)
+      const y = makeLightraysMap(GH, cy, offset)
+      return {
+        weight: weights[k],
+        isIdentity: offset === 0,
+        x0: x.i0, x1: x.i1, xw0: x.w0, xw1: x.w1,
+        y0: y.i0, y1: y.i1, yw0: y.w0, yw1: y.w1,
+      }
+    }),
+  }))
 
   const plan = {
-    W, H, step, GW, GH, gridN, N, specs,
+    W, H, step, GW, GH, gridN, passes,
     ux: makeUpsampleMap(W, GW, step),
     uy: makeUpsampleMap(H, GH, step),
-    iR: new Float32Array(N), iG: new Float32Array(N), iB: new Float32Array(N),
-    sumR: new Float32Array(gridN), sumG: new Float32Array(gridN), sumB: new Float32Array(gridN),
-    gate: new Float32Array(gridN),
-    workR: new Float32Array(maxWork), workG: new Float32Array(maxWork),
-    workB: new Float32Array(maxWork), workW: new Float32Array(maxWork),
+    aR: new Float32Array(gridN), aG: new Float32Array(gridN), aB: new Float32Array(gridN),
+    bR: new Float32Array(gridN), bG: new Float32Array(gridN), bB: new Float32Array(gridN),
+    workR: new Float32Array(GH * W), workG: new Float32Array(GH * W), workB: new Float32Array(GH * W),
   }
   lightraysPlanCache.set(cacheKey, plan)
   return plan
 }
 
-// ImageMagick lightrays radial 9-sample average. Sampling runs on a reduced
-// grid, then the smooth ray/white layers are bilinearly upsampled and composited
-// against the full-resolution source pixels.
+function runRadialZoomPass(GW, GH, taps, inR, inG, inB, outR, outG, outB) {
+  outR.fill(0)
+  outG.fill(0)
+  outB.fill(0)
+  for (let k = 0; k < taps.length; k++) {
+    const tap = taps[k]
+    const wt = tap.weight
+    if (tap.isIdentity) {
+      const n = GW * GH
+      for (let i = 0; i < n; i++) {
+        outR[i] += inR[i] * wt
+        outG[i] += inG[i] * wt
+        outB[i] += inB[i] * wt
+      }
+      continue
+    }
+    const { x0, x1, xw0, xw1, y0, y1, yw0, yw1 } = tap
+    for (let gy = 0; gy < GH; gy++) {
+      const r0 = y0[gy] * GW, r1 = y1[gy] * GW
+      const wy0 = yw0[gy] * wt, wy1 = yw1[gy] * wt
+      const row = gy * GW
+      for (let gx = 0; gx < GW; gx++) {
+        const xa = x0[gx], xb = x1[gx]
+        const wx0 = xw0[gx], wx1 = xw1[gx]
+        const w00 = wx0 * wy0, w10 = wx1 * wy0
+        const w01 = wx0 * wy1, w11 = wx1 * wy1
+        const p00 = r0 + xa, p10 = r0 + xb, p01 = r1 + xa, p11 = r1 + xb
+        const o = row + gx
+        outR[o] += inR[p00] * w00 + inR[p10] * w10 + inR[p01] * w01 + inR[p11] * w11
+        outG[o] += inG[p00] * w00 + inG[p10] * w10 + inG[p01] * w01 + inG[p11] * w11
+        outB[o] += inB[p00] * w00 + inB[p10] * w10 + inB[p01] * w01 + inB[p11] * w11
+      }
+    }
+  }
+}
+
 function makeLightraysKernel(W, H, sensitivity, strength) {
-  const gamma = 1 + (1 - sensitivity) * 0.75
-  const threshold = 0.55 - sensitivity / 6
-  const whiteAlpha = 0.58 * strength
-  const invThreshold = 1 - threshold
-  const inv9 = 1 / 9
+  const threshold = 0.84 - 0.30 * sensitivity
+  const gamma = 1.65 - 0.35 * sensitivity
+  const rayGain = 2.6 * strength
+  const invThreshold = Math.max(1e-4, 1 - threshold)
   const inv255 = 1 / 255
+  const inv4x255 = 0.25 / 255
   const lut = new Float32Array(LIGHTRAYS_LUT_SIZE + 1)
   for (let i = 0; i <= LIGHTRAYS_LUT_SIZE; i++) lut[i] = Math.pow(i / LIGHTRAYS_LUT_SIZE, gamma)
   const plan = makeLightraysPlan(W, H)
   const {
-    step, GW, GH, gridN, N, specs, ux, uy,
-    iR, iG, iB, sumR, sumG, sumB, gate, workR, workG, workB, workW,
+    step, GW, GH, passes, ux, uy,
+    aR, aG, aB, bR, bG, bB, workR, workG, workB,
   } = plan
 
   return function applyLightrays(src, dst) {
-    for (let p = 0, i = 0; p < N; p++, i += 4) {
-      iR[p] = src[i] * inv255
-      iG[p] = src[i + 1] * inv255
-      iB[p] = src[i + 2] * inv255
-    }
-
+    // 2x2 box-averaged downsample + soft highlight extraction into buffer A.
     for (let gy = 0; gy < GH; gy++) {
-      const sy = Math.min(H - 1, gy * step)
-      const srow = sy * W, grow = gy * GW
+      const sy0 = Math.min(H - 1, gy * step)
+      const sy1 = Math.min(H - 1, sy0 + (step > 1 ? 1 : 0))
+      const row0 = sy0 * W, row1 = sy1 * W, grow = gy * GW
       for (let gx = 0; gx < GW; gx++) {
-        const sx = Math.min(W - 1, gx * step)
-        const gi = grow + gx, pi = srow + sx
-        sumR[gi] = iR[pi]; sumG[gi] = iG[pi]; sumB[gi] = iB[pi]
-      }
-    }
-
-    for (let k = 0; k < specs.length; k++) {
-      const { x0, x1, xw0, xw1, y0, y1, yw0, yw1 } = specs[k]
-      for (let sy = 0; sy < H; sy++) {
-        const srow = sy * W, hrow = sy * GW
-        for (let gx = 0; gx < GW; gx++) {
-          const p0 = srow + x0[gx], p1 = srow + x1[gx]
-          const w0 = xw0[gx], w1 = xw1[gx]
-          workR[hrow + gx] = iR[p0] * w0 + iR[p1] * w1
-          workG[hrow + gx] = iG[p0] * w0 + iG[p1] * w1
-          workB[hrow + gx] = iB[p0] * w0 + iB[p1] * w1
+        const sx0 = Math.min(W - 1, gx * step)
+        const sx1 = Math.min(W - 1, sx0 + (step > 1 ? 1 : 0))
+        const i00 = (row0 + sx0) << 2, i10 = (row0 + sx1) << 2
+        const i01 = (row1 + sx0) << 2, i11 = (row1 + sx1) << 2
+        const r = (src[i00] + src[i10] + src[i01] + src[i11]) * inv4x255
+        const g = (src[i00 + 1] + src[i10 + 1] + src[i01 + 1] + src[i11 + 1]) * inv4x255
+        const b = (src[i00 + 2] + src[i10 + 2] + src[i01 + 2] + src[i11 + 2]) * inv4x255
+        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        const gi = grow + gx
+        if (lum <= threshold) {
+          aR[gi] = 0; aG[gi] = 0; aB[gi] = 0
+          continue
         }
-      }
-      for (let gy = 0; gy < GH; gy++) {
-        const r0 = y0[gy] * GW, r1 = y1[gy] * GW
-        const w0 = yw0[gy], w1 = yw1[gy]
-        const out = gy * GW
-        for (let gx = 0; gx < GW; gx++) {
-          sumR[out + gx] += workR[r0 + gx] * w0 + workR[r1 + gx] * w1
-          sumG[out + gx] += workG[r0 + gx] * w0 + workG[r1 + gx] * w1
-          sumB[out + gx] += workB[r0 + gx] * w0 + workB[r1 + gx] * w1
-        }
+        let norm = (lum - threshold) / invThreshold
+        if (norm > 1) norm = 1
+        const m = lut[(norm * LIGHTRAYS_LUT_SIZE) | 0]
+        const wl = LIGHTRAYS_WHITE_LIFT * m
+        const ow = 1 - wl
+        aR[gi] = (r * ow + wl) * m
+        aG[gi] = (g * ow + wl) * m
+        aB[gi] = (b * ow + wl) * m
       }
     }
 
-    for (let gi = 0; gi < gridN; gi++) {
-      let ar = sumR[gi] * inv9, ag = sumG[gi] * inv9, ab = sumB[gi] * inv9
-      if (ar < 0) ar = 0; else if (ar > 1) ar = 1
-      if (ag < 0) ag = 0; else if (ag > 1) ag = 1
-      if (ab < 0) ab = 0; else if (ab > 1) ab = 1
-      sumR[gi] = lut[(ar * LIGHTRAYS_LUT_SIZE) | 0]
-      sumG[gi] = lut[(ag * LIGHTRAYS_LUT_SIZE) | 0]
-      sumB[gi] = lut[(ab * LIGHTRAYS_LUT_SIZE) | 0]
-      const gray = 0.2126 * ar + 0.7152 * ag + 0.0722 * ab
-      let m = (gray - threshold) / invThreshold
-      if (m < 0) m = 0; else if (m > 1) m = 1
-      gate[gi] = lut[(m * LIGHTRAYS_LUT_SIZE) | 0] * whiteAlpha
+    // 3 overlapping inward radial zoom-blur passes (A -> B -> A -> B).
+    let inR = aR, inG = aG, inB = aB
+    let outR = bR, outG = bG, outB = bB
+    for (let p = 0; p < passes.length; p++) {
+      runRadialZoomPass(GW, GH, passes[p].taps, inR, inG, inB, outR, outG, outB)
+      const tR = inR, tG = inG, tB = inB
+      inR = outR; inG = outG; inB = outB
+      outR = tR; outG = tG; outB = tB
     }
 
+    // Separable bilinear upsample (horizontal into work, vertical + Screen blend into dst).
     const { i0: ux0, i1: ux1, w0: uxw0, w1: uxw1 } = ux
     for (let gy = 0; gy < GH; gy++) {
       const grow = gy * GW, orow = gy * W
       for (let x = 0; x < W; x++) {
         const g0 = grow + ux0[x], g1 = grow + ux1[x]
         const w0 = uxw0[x], w1 = uxw1[x]
-        workR[orow + x] = sumR[g0] * w0 + sumR[g1] * w1
-        workG[orow + x] = sumG[g0] * w0 + sumG[g1] * w1
-        workB[orow + x] = sumB[g0] * w0 + sumB[g1] * w1
-        workW[orow + x] = gate[g0] * w0 + gate[g1] * w1
+        workR[orow + x] = inR[g0] * w0 + inR[g1] * w1
+        workG[orow + x] = inG[g0] * w0 + inG[g1] * w1
+        workB[orow + x] = inB[g0] * w0 + inB[g1] * w1
       }
     }
 
@@ -617,22 +645,19 @@ function makeLightraysKernel(W, H, sensitivity, strength) {
       const yw0 = uyw0[y], yw1 = uyw1[y]
       const out = y * W
       for (let x = 0; x < W; x++) {
-        const p = out + x, i = p << 2
-        const rr = workR[r0 + x] * yw0 + workR[r1 + x] * yw1
-        const rg = workG[r0 + x] * yw0 + workG[r1 + x] * yw1
-        const rb = workB[r0 + x] * yw0 + workB[r1 + x] * yw1
-        const alpha = workW[r0 + x] * yw0 + workW[r1 + x] * yw1
-        const origR = iR[p], origG = iG[p], origB = iB[p]
-        let cr = origR + (rr - origR) * strength
-        let cg = origG + (rg - origG) * strength
-        let cb = origB + (rb - origB) * strength
-        if (cr < origR) cr = origR
-        if (cg < origG) cg = origG
-        if (cb < origB) cb = origB
-        const oa = 1 - alpha
-        dst[i] = Math.round((cr * oa + alpha) * 255)
-        dst[i + 1] = Math.round((cg * oa + alpha) * 255)
-        dst[i + 2] = Math.round((cb * oa + alpha) * 255)
+        const i = (out + x) << 2
+        let gr = (workR[r0 + x] * yw0 + workR[r1 + x] * yw1) * rayGain
+        let gg = (workG[r0 + x] * yw0 + workG[r1 + x] * yw1) * rayGain
+        let gb = (workB[r0 + x] * yw0 + workB[r1 + x] * yw1) * rayGain
+        if (gr > 1) gr = 1
+        if (gg > 1) gg = 1
+        if (gb > 1) gb = 1
+        const origR = src[i] * inv255
+        const origG = src[i + 1] * inv255
+        const origB = src[i + 2] * inv255
+        dst[i] = Math.round((origR + (1 - origR) * gr) * 255)
+        dst[i + 1] = Math.round((origG + (1 - origG) * gg) * 255)
+        dst[i + 2] = Math.round((origB + (1 - origB) * gb) * 255)
         dst[i + 3] = src[i + 3]
       }
     }

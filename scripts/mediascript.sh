@@ -2100,28 +2100,37 @@ cmd_derain() {
   apply_im_effect "$key" -colorspace srgb -set colorspace rgb -colorspace hsv -set colorspace rgb
 }
 
-# Process one Light Rays frame. The caller owns the destination path.
+# Process one Light Rays frame (Sony VEGAS-style: highlight-gated bright pass,
+# 3-pass smooth radial zoom blur at half res, Screen composite).
 lightrays_process_frame() {
   local bin="$1" frame="$2" dest="$3" width="$4" height="$5"
-  local fx="$6" white_fx="$7" white_alpha="$8"
+  local extract_fx="$6" ray_gain="$7"
   local prefix="$TMP_DIR/lightrays_${BASHPID}_${RANDOM}"
-  local color_result="${prefix}_color.png" mask_layer="${prefix}_mask.png"
-  local white_layer="${prefix}_white.png"
+  local pass0="${prefix}_p0.png" pass1="${prefix}_p1.png" pass2="${prefix}_p2.png" rays="${prefix}_rays.png"
+  local grid_w="$width" grid_h="$height"
+  if (( width >= 32 && height >= 32 )); then
+    grid_w=$(( (width + 1) / 2 ))
+    grid_h=$(( (height + 1) / 2 ))
+  fi
 
-  MAGICK_THREAD_LIMIT=1 "$bin" "$frame" \
-    \( +clone -virtual-pixel edge -interpolate bilinear -channel RGB -fx "$fx" +channel \) \
-    -compose Lighten -composite "PNG32:$color_result"
-  MAGICK_THREAD_LIMIT=1 "$bin" "$frame" -colorspace Gray -virtual-pixel edge -interpolate bilinear \
-    -channel RGB -fx "$white_fx" +channel "PNG:$mask_layer"
-  MAGICK_THREAD_LIMIT=1 "$bin" -size "${width}x${height}" xc:white "$mask_layer" \
-    -compose CopyOpacity -composite -channel A -evaluate Multiply "$white_alpha" +channel \
-    "PNG32:$white_layer"
-  MAGICK_THREAD_LIMIT=1 "$bin" "$color_result" "$white_layer" -compose Over -composite "PNG32:$dest"
+  local fx1="u.p{i,j}*0.38 + u.p{i+(i-w/2)*-0.010,j+(j-h/2)*-0.010}*0.28 + u.p{i+(i-w/2)*-0.020,j+(j-h/2)*-0.020}*0.20 + u.p{i+(i-w/2)*-0.030,j+(j-h/2)*-0.030}*0.14"
+  local fx2="u.p{i,j}*0.39 + u.p{i+(i-w/2)*-0.028,j+(j-h/2)*-0.028}*0.28 + u.p{i+(i-w/2)*-0.056,j+(j-h/2)*-0.056}*0.20 + u.p{i+(i-w/2)*-0.084,j+(j-h/2)*-0.084}*0.13"
+  local fx3="u.p{i,j}*0.50 + u.p{i+(i-w/2)*-0.060,j+(j-h/2)*-0.060}*0.31 + u.p{i+(i-w/2)*-0.120,j+(j-h/2)*-0.120}*0.19"
+
+  MAGICK_THREAD_LIMIT=1 "$bin" "$frame" -alpha off -filter Box -resize "${grid_w}x${grid_h}!" \
+    -fx "$extract_fx" "PNG24:$pass0"
+  MAGICK_THREAD_LIMIT=1 "$bin" "$pass0" -virtual-pixel edge -interpolate bilinear \
+    -fx "$fx1" "PNG24:$pass1"
+  MAGICK_THREAD_LIMIT=1 "$bin" "$pass1" -virtual-pixel edge -interpolate bilinear \
+    -fx "$fx2" "PNG24:$pass2"
+  MAGICK_THREAD_LIMIT=1 "$bin" "$pass2" -virtual-pixel edge -interpolate bilinear \
+    -fx "$fx3" -filter Triangle -resize "${width}x${height}!" \
+    -evaluate Multiply "$ray_gain" "PNG24:$rays"
+  MAGICK_THREAD_LIMIT=1 "$bin" "$frame" "$rays" -compose Screen -composite "PNG32:$dest"
 }
 
-# Vegas-style radial Light Rays with a restrained neutral-white highlight boost.
-# SENSITIVITY controls the highlight threshold and curve; STRENGTH controls
-# both the ray blend and the additional white-bright layer.
+# Sony VEGAS-style radial Light Rays.
+# SENSITIVITY controls the highlight threshold and curve; STRENGTH controls ray gain.
 cmd_lightrays() {
   local key="${1:?lightrays requires MEDIA_KEY}"
   shift
@@ -2169,35 +2178,21 @@ cmd_lightrays() {
   fi
   materialize_deferred "$key"
 
-  local bin out_layer fx white_fx sample_terms="" offset coords
-  local sensitivity_gamma highlight_threshold white_alpha
-  sensitivity_gamma="$(LC_ALL=C awk -v s="$sensitivity" 'BEGIN { printf "%.8f", 1 + (1-s)*0.75 }')"
-  # 0.6 sensitivity gives the calibrated 0.45 highlight threshold.
-  highlight_threshold="$(LC_ALL=C awk -v s="$sensitivity" 'BEGIN { printf "%.8f", 0.55 - (s/6) }')"
-  # The white pass is 55% at strength 0.95 and fades to zero with strength.
-  white_alpha="$(LC_ALL=C awk -v s="$strength" 'BEGIN { printf "%.8f", 0.58*s }')"
+  local bin out_layer extract_fx
+  local sensitivity_gamma highlight_threshold ray_gain inv_threshold
+  highlight_threshold="$(LC_ALL=C awk -v s="$sensitivity" 'BEGIN { printf "%.8f", 0.84 - 0.30*s }')"
+  inv_threshold="$(LC_ALL=C awk -v t="$highlight_threshold" 'BEGIN { d = 1 - t; printf "%.8f", (d > 0.0001 ? d : 0.0001) }')"
+  sensitivity_gamma="$(LC_ALL=C awk -v s="$sensitivity" 'BEGIN { printf "%.8f", 1.65 - 0.35*s }')"
+  ray_gain="$(LC_ALL=C awk -v s="$strength" 'BEGIN { printf "%.8f", 2.6*s }')"
 
   bin="$(magick_bin)"
   [[ -n "$bin" ]] || { echo "Error: ImageMagick is required for lightrays." >&2; exit 1; }
 
-  # Nine inward radial samples, matching the supplied ImageMagick FX formula.
-  for offset in 0.025 0.05 0.075 0.1 0.125 0.15 0.175 0.2; do
-    coords="i+(i-w/2)*-${offset},j+(j-h/2)*-${offset}"
-    if [[ -n "$sample_terms" ]]; then sample_terms+=" + "; fi
-    sample_terms+="u.p{${coords}}"
-  done
-  sample_terms+=" + u.p{i,j}"
-
-  # Original color ray pass: preserves source color/detail and applies strength.
-  fx="ray=(${sample_terms})/9;
-ray=pow(max(0,min(1,ray)),${sensitivity_gamma});
-u.p{i,j} + (ray-u.p{i,j})*${strength}"
-
-  # White pass: evaluate the same radial samples in grayscale, gate midtones,
-  # and use the mask as opacity on a white layer. This brightens actual rays
-  # without tinting the source image blue/gray or washing out its colors.
-  white_fx="ray=(${sample_terms})/9;
-pow(max(0,min(1,(ray-${highlight_threshold})/(1-${highlight_threshold}))),${sensitivity_gamma})"
+  # Soft bright-pass extraction matching vegaswave.mjs makeLightraysKernel.
+  extract_fx="lum=0.2126*u.p{i,j}.r + 0.7152*u.p{i,j}.g + 0.0722*u.p{i,j}.b;
+mask=lum<=${highlight_threshold}?0:pow(min(1,(lum-${highlight_threshold})/${inv_threshold}),${sensitivity_gamma});
+wl=0.25*mask;
+(u*(1-wl)+wl)*mask"
 
   if [[ "${MEDIA_KIND[$key]:-image}" == video || "${MEDIA_KIND[$key]:-image}" == gif ]]; then
     local frames="${MEDIA_FRAMES_DIR[$key]}" count i frame final_layer
@@ -2209,7 +2204,7 @@ pow(max(0,min(1,(ray-${highlight_threshold})/(1-${highlight_threshold}))),${sens
       final_layer="$TMP_DIR/${key}_lightrays_final_${i}_${RANDOM}.png"
       (
         lightrays_process_frame "$bin" "$frame" "$final_layer" \
-          "${MEDIA_W[$key]}" "${MEDIA_H[$key]}" "$fx" "$white_fx" "$white_alpha" &&
+          "${MEDIA_W[$key]}" "${MEDIA_H[$key]}" "$extract_fx" "$ray_gain" &&
           mv -f -- "$final_layer" "$frame"
       ) &
       pids+=("$!")
@@ -2227,7 +2222,7 @@ pow(max(0,min(1,(ray-${highlight_threshold})/(1-${highlight_threshold}))),${sens
     local frame="${MEDIA_LAYER[$key]}"
     out_layer="$TMP_DIR/${key}_lightrays_final_${RANDOM}.png"
     lightrays_process_frame "$bin" "$frame" "$out_layer" \
-      "${MEDIA_W[$key]}" "${MEDIA_H[$key]}" "$fx" "$white_fx" "$white_alpha"
+      "${MEDIA_W[$key]}" "${MEDIA_H[$key]}" "$extract_fx" "$ray_gain"
     MEDIA_LAYER["$key"]="$out_layer"
   fi
   sync_svg_from_layer "$key"

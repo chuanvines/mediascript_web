@@ -104,7 +104,7 @@ declare -A MEDIA_DEFERRED_W   # on-disk frame width before the deferred queue be
 declare -A MEDIA_DEFERRED_H   # on-disk frame height before the deferred queue began
 declare -A LOAD_TRIM_SECONDS  # load hint: first following command trims video to this duration
 declare -A LOAD_TRIM_FRAMES   # load hint: first following command only needs this many frames
-declare -A LOAD_STREAM_VIDEO  # load hint: load -> lightrays+ -> render (mp4/webm) skips PNG extraction
+declare -A LOAD_STREAM_VIDEO  # load hint: load -> streamable effects -> render (mp4/webm) skips PNG extraction
 declare -A MEDIA_STREAM_VIDEO # key has no extracted PNG frames; render streams source -> JS -> encoder
 DEFER_OP_SEQ=0
 
@@ -873,6 +873,8 @@ render_stream_video() {
 defer_ready() {
   local key="$1"
   (( DEFER_AVAILABLE )) || return 1
+  # Streamed videos have no PNG frames; ops queue straight onto the source.
+  stream_ready "$key" && return 0
   local kind="${MEDIA_KIND[$key]:-image}"
   [[ "$kind" == video || "$kind" == gif ]] || return 1
   [[ -n "${MEDIA_LAYER[$key]+x}" && -s "${MEDIA_LAYER[$key]}" ]] || return 1
@@ -4575,16 +4577,20 @@ collect_load_hints() {
       continue
     fi
     key="${PARSED_ARGS[1]:-}"
-    if [[ "$cmd" == lightrays && -n "$key" && -n "${stream_state["$key"]+x}" ]]; then
-      if [[ "${stream_state["$key"]}" == loaded || "${stream_state["$key"]}" == lightrays ]]; then
-        stream_state["$key"]="lightrays"
-      else
+    # Effects that run in the streaming pipeline. lightrays, pinchpunch and invert
+    # always queue work ("queued"); hueshiftccs may be a no-op, so it keeps the state.
+    if [[ "$cmd" =~ ^(lightrays|pinchpunch|invert|hueshiftccs)$ && -n "$key" && -n "${stream_state["$key"]+x}" ]]; then
+      if [[ "${stream_state["$key"]}" != loaded && "${stream_state["$key"]}" != queued ]]; then
         stream_state["$key"]="invalid"
+      elif [[ "$cmd" != hueshiftccs ]]; then
+        stream_state["$key"]="queued"
       fi
+    elif [[ "$cmd" == multipitch && -n "$key" && -n "${stream_state["$key"]+x}" ]]; then
+      : # audio only, so the picture can still be streamed
     elif [[ "$cmd" == render && -n "$key" && -n "${stream_state["$key"]+x}" ]]; then
       mime="${PARSED_ARGS[2]:-}"
       mime="${mime,,}"
-      if [[ "${stream_state["$key"]}" == lightrays && ${#PARSED_ARGS[@]} -le 3 ]] &&
+      if [[ "${stream_state["$key"]}" == queued && ${#PARSED_ARGS[@]} -le 3 ]] &&
          [[ -z "$mime" || "$mime" == video/mp4 || "$mime" == mp4 || "$mime" == video || "$mime" == video/webm || "$mime" == webm ]]; then
         stream_state["$key"]="ready"
       else

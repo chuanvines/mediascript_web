@@ -19,6 +19,7 @@
 //     im\t<amount>            (ImageMagick -implode amount; negative explodes)
 //     inv                     (invert RGB channels, keeping alpha)
 //     hsv\t<hue>\t<sat>\t<val>  (ImageMagick -modulate hue/degrees, saturation%, value%)
+//     lr\t<sensitivity>\t<strength>  (lightrays sensitivity 0..1, strength 0..1)
 //     snap                    (emit the current frame as a joined-reexport snapshot)
 
 import fs from 'node:fs'
@@ -450,12 +451,201 @@ function makeHsvKernel(hueDeg, satPct, valPct) {
   }
 }
 
+const LIGHTRAYS_OFFSETS = [0.025, 0.05, 0.075, 0.1, 0.125, 0.15, 0.175, 0.2]
+const LIGHTRAYS_GRID = 2
+const LIGHTRAYS_LUT_SIZE = 4096
+const lightraysPlanCache = new Map()
+
+function makeLightraysMap(size, step, srcW, center, offset) {
+  const count = Math.ceil((size - 1) / step) + 1
+  const i0 = new Int32Array(count), i1 = new Int32Array(count)
+  const w0 = new Float32Array(count), w1 = new Float32Array(count)
+  const s = 1 - offset
+  for (let g = 0; g < count; g++) {
+    const tx = (g * step) * s + center * offset
+    const it = Math.floor(tx)
+    const f = tx - it
+    const a = it < 0 ? 0 : (it >= srcW ? srcW - 1 : it)
+    const b = it + 1 < 0 ? 0 : (it + 1 >= srcW ? srcW - 1 : it + 1)
+    i0[g] = a; i1[g] = b
+    w1[g] = f; w0[g] = 1 - f
+  }
+  return { i0, i1, w0, w1 }
+}
+
+function makeUpsampleMap(size, gridSize, step) {
+  const i0 = new Int32Array(size), i1 = new Int32Array(size)
+  const w0 = new Float32Array(size), w1 = new Float32Array(size)
+  for (let x = 0; x < size; x++) {
+    const g = x / step
+    let a = Math.floor(g)
+    if (a >= gridSize) a = gridSize - 1
+    let b = a + 1
+    if (b >= gridSize) b = gridSize - 1
+    const f = g - a
+    i0[x] = a; i1[x] = b
+    w1[x] = f; w0[x] = 1 - f
+  }
+  return { i0, i1, w0, w1 }
+}
+
+function makeLightraysPlan(W, H) {
+  const cacheKey = `${W}x${H}`
+  const cached = lightraysPlanCache.get(cacheKey)
+  if (cached) return cached
+  if (lightraysPlanCache.size >= 2) lightraysPlanCache.clear()
+
+  const step = (W < 32 || H < 32) ? 1 : LIGHTRAYS_GRID
+  const GW = Math.ceil((W - 1) / step) + 1
+  const GH = Math.ceil((H - 1) / step) + 1
+  const gridN = GW * GH
+  const N = W * H
+  const maxWork = Math.max(H * GW, GH * W)
+
+  const specs = LIGHTRAYS_OFFSETS.map((offset) => {
+    const x = makeLightraysMap(W, step, W, W / 2, offset)
+    const y = makeLightraysMap(H, step, H, H / 2, offset)
+    return {
+      x0: x.i0, x1: x.i1, xw0: x.w0, xw1: x.w1,
+      y0: y.i0, y1: y.i1, yw0: y.w0, yw1: y.w1,
+    }
+  })
+
+  const plan = {
+    W, H, step, GW, GH, gridN, N, specs,
+    ux: makeUpsampleMap(W, GW, step),
+    uy: makeUpsampleMap(H, GH, step),
+    iR: new Float32Array(N), iG: new Float32Array(N), iB: new Float32Array(N),
+    sumR: new Float32Array(gridN), sumG: new Float32Array(gridN), sumB: new Float32Array(gridN),
+    gate: new Float32Array(gridN),
+    workR: new Float32Array(maxWork), workG: new Float32Array(maxWork),
+    workB: new Float32Array(maxWork), workW: new Float32Array(maxWork),
+  }
+  lightraysPlanCache.set(cacheKey, plan)
+  return plan
+}
+
+// ImageMagick lightrays radial 9-sample average. Sampling runs on a reduced
+// grid, then the smooth ray/white layers are bilinearly upsampled and composited
+// against the full-resolution source pixels.
+function makeLightraysKernel(W, H, sensitivity, strength) {
+  const gamma = 1 + (1 - sensitivity) * 0.75
+  const threshold = 0.55 - sensitivity / 6
+  const whiteAlpha = 0.58 * strength
+  const invThreshold = 1 - threshold
+  const inv9 = 1 / 9
+  const inv255 = 1 / 255
+  const lut = new Float32Array(LIGHTRAYS_LUT_SIZE + 1)
+  for (let i = 0; i <= LIGHTRAYS_LUT_SIZE; i++) lut[i] = Math.pow(i / LIGHTRAYS_LUT_SIZE, gamma)
+  const plan = makeLightraysPlan(W, H)
+  const {
+    step, GW, GH, gridN, N, specs, ux, uy,
+    iR, iG, iB, sumR, sumG, sumB, gate, workR, workG, workB, workW,
+  } = plan
+
+  return function applyLightrays(src, dst) {
+    for (let p = 0, i = 0; p < N; p++, i += 4) {
+      iR[p] = src[i] * inv255
+      iG[p] = src[i + 1] * inv255
+      iB[p] = src[i + 2] * inv255
+    }
+
+    for (let gy = 0; gy < GH; gy++) {
+      const sy = Math.min(H - 1, gy * step)
+      const srow = sy * W, grow = gy * GW
+      for (let gx = 0; gx < GW; gx++) {
+        const sx = Math.min(W - 1, gx * step)
+        const gi = grow + gx, pi = srow + sx
+        sumR[gi] = iR[pi]; sumG[gi] = iG[pi]; sumB[gi] = iB[pi]
+      }
+    }
+
+    for (let k = 0; k < specs.length; k++) {
+      const { x0, x1, xw0, xw1, y0, y1, yw0, yw1 } = specs[k]
+      for (let sy = 0; sy < H; sy++) {
+        const srow = sy * W, hrow = sy * GW
+        for (let gx = 0; gx < GW; gx++) {
+          const p0 = srow + x0[gx], p1 = srow + x1[gx]
+          const w0 = xw0[gx], w1 = xw1[gx]
+          workR[hrow + gx] = iR[p0] * w0 + iR[p1] * w1
+          workG[hrow + gx] = iG[p0] * w0 + iG[p1] * w1
+          workB[hrow + gx] = iB[p0] * w0 + iB[p1] * w1
+        }
+      }
+      for (let gy = 0; gy < GH; gy++) {
+        const r0 = y0[gy] * GW, r1 = y1[gy] * GW
+        const w0 = yw0[gy], w1 = yw1[gy]
+        const out = gy * GW
+        for (let gx = 0; gx < GW; gx++) {
+          sumR[out + gx] += workR[r0 + gx] * w0 + workR[r1 + gx] * w1
+          sumG[out + gx] += workG[r0 + gx] * w0 + workG[r1 + gx] * w1
+          sumB[out + gx] += workB[r0 + gx] * w0 + workB[r1 + gx] * w1
+        }
+      }
+    }
+
+    for (let gi = 0; gi < gridN; gi++) {
+      let ar = sumR[gi] * inv9, ag = sumG[gi] * inv9, ab = sumB[gi] * inv9
+      if (ar < 0) ar = 0; else if (ar > 1) ar = 1
+      if (ag < 0) ag = 0; else if (ag > 1) ag = 1
+      if (ab < 0) ab = 0; else if (ab > 1) ab = 1
+      sumR[gi] = lut[(ar * LIGHTRAYS_LUT_SIZE) | 0]
+      sumG[gi] = lut[(ag * LIGHTRAYS_LUT_SIZE) | 0]
+      sumB[gi] = lut[(ab * LIGHTRAYS_LUT_SIZE) | 0]
+      const gray = 0.2126 * ar + 0.7152 * ag + 0.0722 * ab
+      let m = (gray - threshold) / invThreshold
+      if (m < 0) m = 0; else if (m > 1) m = 1
+      gate[gi] = lut[(m * LIGHTRAYS_LUT_SIZE) | 0] * whiteAlpha
+    }
+
+    const { i0: ux0, i1: ux1, w0: uxw0, w1: uxw1 } = ux
+    for (let gy = 0; gy < GH; gy++) {
+      const grow = gy * GW, orow = gy * W
+      for (let x = 0; x < W; x++) {
+        const g0 = grow + ux0[x], g1 = grow + ux1[x]
+        const w0 = uxw0[x], w1 = uxw1[x]
+        workR[orow + x] = sumR[g0] * w0 + sumR[g1] * w1
+        workG[orow + x] = sumG[g0] * w0 + sumG[g1] * w1
+        workB[orow + x] = sumB[g0] * w0 + sumB[g1] * w1
+        workW[orow + x] = gate[g0] * w0 + gate[g1] * w1
+      }
+    }
+
+    const { i0: uy0, i1: uy1, w0: uyw0, w1: uyw1 } = uy
+    for (let y = 0; y < H; y++) {
+      const r0 = uy0[y] * W, r1 = uy1[y] * W
+      const yw0 = uyw0[y], yw1 = uyw1[y]
+      const out = y * W
+      for (let x = 0; x < W; x++) {
+        const p = out + x, i = p << 2
+        const rr = workR[r0 + x] * yw0 + workR[r1 + x] * yw1
+        const rg = workG[r0 + x] * yw0 + workG[r1 + x] * yw1
+        const rb = workB[r0 + x] * yw0 + workB[r1 + x] * yw1
+        const alpha = workW[r0 + x] * yw0 + workW[r1 + x] * yw1
+        const origR = iR[p], origG = iG[p], origB = iB[p]
+        let cr = origR + (rr - origR) * strength
+        let cg = origG + (rg - origG) * strength
+        let cb = origB + (rb - origB) * strength
+        if (cr < origR) cr = origR
+        if (cg < origG) cg = origG
+        if (cb < origB) cb = origB
+        const oa = 1 - alpha
+        dst[i] = Math.round((cr * oa + alpha) * 255)
+        dst[i + 1] = Math.round((cg * oa + alpha) * 255)
+        dst[i + 2] = Math.round((cb * oa + alpha) * 255)
+        dst[i + 3] = src[i + 3]
+      }
+    }
+  }
+}
+
 function makeKernel(W, H, fps, op) {
   if (op.kind === 'vw') return makeWaveKernel(W, H, fps, op.params)
   if (op.kind === 'im') return makeImplodeKernel(W, H, op.amount)
   if (op.kind === 'pp') return makePinchKernel(W, H, op.params)
   if (op.kind === 'inv') return makeInvertKernel()
   if (op.kind === 'hsv') return makeHsvKernel(...op.params)
+  if (op.kind === 'lr') return makeLightraysKernel(W, H, ...op.params)
   return null
 }
 
@@ -574,6 +764,16 @@ function parseSpec(specPath) {
       const last = segments[segments.length - 1]
       if (last && last.type === 'js') last.ops.push({ kind: 'hsv', params })
       else segments.push({ type: 'js', ops: [{ kind: 'hsv', params }] })
+    } else if (cols[0] === 'lr') {
+      const params = cols.slice(1, 3).map(Number)
+      if (params.length !== 2 || params.some((v) => !Number.isFinite(v)) ||
+          params[0] <= 0 || params[0] > 1 || params[1] < 0 || params[1] > 1) {
+        throw new Error('Invalid lightrays parameters in spec')
+      }
+      if (params[1] === 0) continue
+      const last = segments[segments.length - 1]
+      if (last && last.type === 'js') last.ops.push({ kind: 'lr', params })
+      else segments.push({ type: 'js', ops: [{ kind: 'lr', params }] })
     } else if (cols[0] === 'snap') {
       segments.push({ type: 'snap' })
     }

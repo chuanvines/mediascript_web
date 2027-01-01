@@ -614,6 +614,18 @@ queue_hsv() {
   fi
 }
 
+queue_lr() {
+  local key="$1" sensitivity="$2" strength="$3"
+  local line=$'lr\t'"${sensitivity}"$'\t'"${strength}"
+  if [[ -z "${MEDIA_DEFERRED[$key]:-}" ]]; then
+    MEDIA_DEFERRED_W["$key"]="${MEDIA_W[$key]}"
+    MEDIA_DEFERRED_H["$key"]="${MEDIA_H[$key]}"
+    MEDIA_DEFERRED["$key"]="$line"
+  else
+    MEDIA_DEFERRED["$key"]+=$'\n'"$line"
+  fi
+}
+
 # Apply queued deferred ops for $1 to real PNG frames in one streamed pipeline.
 materialize_deferred() {
   local key="$1"
@@ -670,7 +682,7 @@ flush_all_deferred() {
 
 is_deferrable_cmd() {
   case "$1" in
-    haah|mirrorleft|waaw|mirrorright|woow|mirrortop|hooh|mirrorbottom|swaprgba|hueshiftccs|hueshifthsv|flop|flip|invert|vegaswave|explode|implode|pinchpunch)
+    haah|mirrorleft|waaw|mirrorright|woow|mirrortop|hooh|mirrorbottom|swaprgba|hueshiftccs|hueshifthsv|flop|flip|invert|vegaswave|explode|implode|pinchpunch|lightrays)
       return 0 ;;
     *) return 1 ;;
   esac
@@ -2065,6 +2077,16 @@ cmd_lightrays() {
     exit 1
   }
 
+  [[ -n "${MEDIA_LAYER[$key]+x}" && -s "${MEDIA_LAYER[$key]}" ]] || {
+    echo "Error: unknown or empty MEDIA_KEY '$key'" >&2
+    exit 1
+  }
+  if defer_ready "$key"; then
+    queue_lr "$key" "$sensitivity" "$strength"
+    return 0
+  fi
+  materialize_deferred "$key"
+
   local bin out_layer fx white_fx sample_terms="" offset coords
   local sensitivity_gamma highlight_threshold white_alpha
   sensitivity_gamma="$(LC_ALL=C awk -v s="$sensitivity" 'BEGIN { printf "%.8f", 1 + (1-s)*0.75 }')"
@@ -2075,10 +2097,6 @@ cmd_lightrays() {
 
   bin="$(magick_bin)"
   [[ -n "$bin" ]] || { echo "Error: ImageMagick is required for lightrays." >&2; exit 1; }
-  [[ -n "${MEDIA_LAYER[$key]+x}" && -s "${MEDIA_LAYER[$key]}" ]] || {
-    echo "Error: unknown or empty MEDIA_KEY '$key'" >&2
-    exit 1
-  }
 
   # Nine inward radial samples, matching the supplied ImageMagick FX formula.
   for offset in 0.025 0.05 0.075 0.1 0.125 0.15 0.175 0.2; do
@@ -3018,7 +3036,7 @@ cmd_reexport() {
       tokenize_command_line "$line_code" || { fast=0; break; }
       line_cmd="${PARSED_ARGS[0],,}"
       case "$line_cmd" in
-        explode|implode|vegaswave|pinchpunch|invert|hueshifthsv)
+        explode|implode|vegaswave|pinchpunch|invert|hueshifthsv|lightrays)
           [[ "${PARSED_ARGS[1]:-}" == "$key" ]] || { fast=0; break; }
           frame_code+="$line_code"$'\n'
           has_frame=1 ;;

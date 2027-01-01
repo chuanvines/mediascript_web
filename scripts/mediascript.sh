@@ -99,6 +99,8 @@ declare -A MEDIA_REPLACE   # "<longest 0|1> <noloop 0|1>"
 declare -A MEDIA_DEFERRED     # queued deferred pixel op specs per video/gif MEDIA_KEY
 declare -A MEDIA_DEFERRED_W   # on-disk frame width before the deferred queue began
 declare -A MEDIA_DEFERRED_H   # on-disk frame height before the deferred queue began
+declare -A LOAD_TRIM_SECONDS  # load hint: first following command trims video to this duration
+declare -A LOAD_TRIM_FRAMES   # load hint: first following command only needs this many frames
 DEFER_OP_SEQ=0
 
 # ---------- Helpers ----------
@@ -557,6 +559,19 @@ queue_vw() {
   fi
 }
 
+# Queue an implode/explode (ImageMagick -implode AMOUNT) into the JS frame pipeline.
+queue_im() {
+  local key="$1" amount="$2"
+  local line=$'im\t'"${amount}"
+  if [[ -z "${MEDIA_DEFERRED[$key]:-}" ]]; then
+    MEDIA_DEFERRED_W["$key"]="${MEDIA_W[$key]}"
+    MEDIA_DEFERRED_H["$key"]="${MEDIA_H[$key]}"
+    MEDIA_DEFERRED["$key"]="$line"
+  else
+    MEDIA_DEFERRED["$key"]+=$'\n'"$line"
+  fi
+}
+
 # Apply queued deferred ops for $1 to real PNG frames in one streamed pipeline.
 materialize_deferred() {
   local key="$1"
@@ -613,7 +628,7 @@ flush_all_deferred() {
 
 is_deferrable_cmd() {
   case "$1" in
-    haah|mirrorleft|waaw|mirrorright|woow|mirrortop|hooh|mirrorbottom|swaprgba|hueshiftccs|flop|flip|invert|vegaswave)
+    haah|mirrorleft|waaw|mirrorright|woow|mirrortop|hooh|mirrorbottom|swaprgba|hueshiftccs|flop|flip|invert|vegaswave|explode|implode)
       return 0 ;;
     *) return 1 ;;
   esac
@@ -1515,7 +1530,16 @@ cmd_load() {
     # Convert VFR inputs to a predictable CFR frame sequence so frame effects,
     # overlays, and final audio/video duration stay in sync.
     # FFmpeg 7+ removed -vsync; -fps_mode replaces it (available since 5.1).
-    ffmpeg -nostdin -hide_banner -loglevel error -y -i "$raw_path" -map 0:v:0 -vf "fps=${fps}" -fps_mode cfr -start_number 1 -compression_level 1 -pred paeth "$frames/frame_%06d.png"
+    local -a frame_limit=()
+    if [[ -n "${LOAD_TRIM_SECONDS["$key"]:-}" ]]; then
+      local keep_frames
+      keep_frames="$(LC_ALL=C awk -v d="${LOAD_TRIM_SECONDS["$key"]}" -v f="$fps" 'BEGIN { n = int(d * f + 0.5); print (n < 1 ? 1 : n) }')"
+      frame_limit=(-frames:v "$keep_frames")
+    elif [[ -n "${LOAD_TRIM_FRAMES["$key"]:-}" ]]; then
+      frame_limit=(-frames:v "${LOAD_TRIM_FRAMES["$key"]}")
+    fi
+    unset 'LOAD_TRIM_SECONDS[$key]' 'LOAD_TRIM_FRAMES[$key]'
+    ffmpeg -nostdin -hide_banner -loglevel error -y -i "$raw_path" -map 0:v:0 -vf "fps=${fps}" -fps_mode cfr -start_number 1 "${frame_limit[@]}" -compression_level 1 -pred paeth "$frames/frame_%06d.png"
     local count
     count="$(find "$frames" -maxdepth 1 -type f -name 'frame_*.png' | wc -l | tr -d ' ')"
     (( count > 0 )) || { echo "Error: no frames could be extracted from '$url_or_path'." >&2; exit 1; }
@@ -1688,6 +1712,11 @@ cmd_explode() {
   local key="${1:?explode requires MEDIA_KEY}"
   local strength
   strength="$(strip_param_prefix "${2:-10}")"
+  if [[ "$strength" =~ ^-?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] && defer_ready "$key"; then
+    queue_im "$key" "-${strength}"
+    return 0
+  fi
+  materialize_deferred "$key"
   apply_im_effect "$key" -implode "-${strength}"
 }
 
@@ -1695,6 +1724,11 @@ cmd_implode() {
   local key="${1:?implode requires MEDIA_KEY}"
   local strength
   strength="$(strip_param_prefix "${2:-0.5}")"
+  if [[ "$strength" =~ ^-?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] && defer_ready "$key"; then
+    queue_im "$key" "$strength"
+    return 0
+  fi
+  materialize_deferred "$key"
   apply_im_effect "$key" -implode "$strength"
 }
 
@@ -2904,28 +2938,129 @@ cmd_reexport() {
   # running CODE so the source clip is not processed in full just to be cut.
   trim_end "$key" "$duration"
 
-  for (( power = 1; power <= powers; power++ )); do
-    LOOP_DEPTH=$((LOOP_DEPTH + 1))
-    run_code "$code"
-    LOOP_DEPTH=$((LOOP_DEPTH - 1))
-    require_timeline reexport "$key"
-    trim_end "$key" "$duration"
-    if [[ "${MEDIA_KIND[$key]}" != audio ]]; then
-      for (( i = 1; i <= MEDIA_FRAME_COUNT[$key]; i++ )); do
-        total=$((total + 1))
-        fast_copy "$(printf '%s/frame_%06d.png' "${MEDIA_FRAMES_DIR[$key]}" "$i")" "$(printf '%s/frame_%06d.png' "$all_frames" "$total")"
+  # Fast path: when CODE only queues per-frame JS ops (explode/implode/vegaswave),
+  # all passes can run on one streamed frame decoding instead of round-tripping
+  # PNGs between every pass. Each pass still transforms the previous pass's frame
+  # and gets its own snapshot in the joined output.
+  local fused=0
+  if (( DEFER_AVAILABLE )) && [[ "${MEDIA_KIND[$key]}" == video || "${MEDIA_KIND[$key]}" == gif ]]; then
+    local only_js=1 line_code
+    while IFS= read -r line_code || [[ -n "$line_code" ]]; do
+      line_code="${line_code%$'\r'}"
+      line_code="${line_code#"${line_code%%[![:space:]]*}"}"
+      line_code="${line_code%"${line_code##*[![:space:]]}"}"
+      [[ -z "$line_code" || "$line_code" == \#* ]] && continue
+      tokenize_command_line "$line_code" || { only_js=0; break; }
+      case "${PARSED_ARGS[0],,}" in
+        explode|implode|vegaswave) ;;
+        *) only_js=0; break ;;
+      esac
+      [[ "${PARSED_ARGS[1]:-}" == "$key" ]] || { only_js=0; break; }
+    done <<< "$code"
+    [[ -n "${MEDIA_DEFERRED[$key]:-}" ]] && only_js=0
+    if (( only_js )); then
+      fused=1
+      local start_count="${MEDIA_FRAME_COUNT[$key]}" start_fps="${MEDIA_FPS[$key]}"
+      local start_w="${MEDIA_W[$key]}" start_h="${MEDIA_H[$key]}"
+      local dk cur prev_len=0
+      for (( power = 1; power <= powers; power++ )); do
+        LOOP_DEPTH=$((LOOP_DEPTH + 1))
+        run_code "$code"
+        LOOP_DEPTH=$((LOOP_DEPTH - 1))
+        cur="${MEDIA_DEFERRED[$key]:-}"
+        if (( ${#cur} <= prev_len )) || [[ "${MEDIA_FRAME_COUNT[$key]}" != "$start_count" ]] ||
+           [[ "${MEDIA_FPS[$key]}" != "$start_fps" ]] || [[ "${MEDIA_W[$key]}" != "$start_w" ]] ||
+           [[ "${MEDIA_H[$key]}" != "$start_h" ]]; then
+          fused=0; break
+        fi
+        for dk in "${!MEDIA_DEFERRED[@]}"; do
+          [[ "$dk" == "$key" ]] || { fused=0; break; }
+        done
+        (( fused )) || break
+        MEDIA_DEFERRED["$key"]+=$'\n''snap'
+        prev_len=${#MEDIA_DEFERRED["$key"]}
+        echo "reexport: power $power/$powers done" >&2
       done
+
+      if (( fused )); then
+        local count="$start_count" spec
+        total=$((count * powers))
+        spec="$TMP_DIR/${key}_reexport_${RANDOM}${RANDOM}.spec"
+        {
+          printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+            "${MEDIA_FRAMES_DIR[$key]}" "$all_frames" "$start_fps" "$count" \
+            "$start_w" "$start_h"
+          printf '%s\n' "${MEDIA_DEFERRED[$key]}"
+        } > "$spec"
+        local consume=1 other other_dir="${MEDIA_FRAMES_DIR[$key]}"
+        for other in "${!MEDIA_FRAMES_DIR[@]}"; do
+          [[ "$other" != "$key" && "${MEDIA_FRAMES_DIR[$other]}" == "$other_dir" ]] && { consume=0; break; }
+        done
+        if ! VEGASWAVE_CONSUME_INPUT="$consume" "$NODE_BIN" "$VEGASWAVE_HELPER" "$spec"; then
+          rm -f -- "$spec"
+          echo "Error: reexport pipeline failed for '$key'." >&2; exit 1
+        fi
+        rm -f -- "$spec"
+        local produced
+        produced="$(find "$all_frames" -maxdepth 1 -type f -name 'frame_*.png' | wc -l | tr -d ' ')"
+        if (( produced != total )); then
+          echo "Error: reexport pipeline produced $produced frames, expected $total for '$key'." >&2; exit 1
+        fi
+        local dk_clean
+        for dk_clean in "${!MEDIA_DEFERRED[@]}"; do
+          [[ "$dk_clean" == "$key" ]] && continue
+          unset 'MEDIA_DEFERRED[$dk_clean]' 'MEDIA_DEFERRED_W[$dk_clean]' 'MEDIA_DEFERRED_H[$dk_clean]'
+        done
+        unset 'MEDIA_DEFERRED[$key]' 'MEDIA_DEFERRED_W[$key]' 'MEDIA_DEFERRED_H[$key]'
+        local in_use=0
+        for other in "${!MEDIA_FRAMES_DIR[@]}"; do
+          [[ "$other" != "$key" && "${MEDIA_FRAMES_DIR[$other]}" == "$other_dir" ]] && { in_use=1; break; }
+        done
+        (( in_use )) || rm -rf -- "$other_dir"
+        set_frames "$key" "$all_frames" "$total"
+        MEDIA_DURATION["$key"]="$(LC_ALL=C awk -v n="$total" -v f="$start_fps" 'BEGIN { printf "%.6f", n / f }')"
+        if [[ -n "${MEDIA_AUDIO[$key]:-}" ]]; then
+          local audio_source="${MEDIA_AUDIO[$key]}" audio_absolute
+          [[ -s "$audio_source" ]] || { echo "Error: reexport audio snapshot is missing." >&2; exit 1; }
+          audio_absolute="$(cd "$(dirname "$audio_source")" && pwd)/$(basename "$audio_source")"
+          for (( power = 1; power <= powers; power++ )); do
+            ln -s -- "$audio_absolute" "$work/part_$power.wav"
+            echo "file 'part_$power.wav'" >> "$list"
+          done
+        fi
+      else
+        local dk_clean
+        for dk_clean in "${!MEDIA_DEFERRED[@]}"; do
+          unset 'MEDIA_DEFERRED[$dk_clean]' 'MEDIA_DEFERRED_W[$dk_clean]' 'MEDIA_DEFERRED_H[$dk_clean]'
+        done
+      fi
     fi
-    if [[ -n "${MEDIA_AUDIO[$key]:-}" ]]; then
-      local audio_source="${MEDIA_AUDIO[$key]}" audio_absolute
-      [[ -s "$audio_source" ]] || { echo "Error: reexport audio snapshot is missing for power $power." >&2; exit 1; }
-      audio_absolute="$(cd "$(dirname "$audio_source")" && pwd)/$(basename "$audio_source")"
-      # Audio files are immutable snapshots in TMP_DIR, so a symlink avoids a full WAV copy.
-      ln -s -- "$audio_absolute" "$work/part_$power.wav"
-      echo "file 'part_$power.wav'" >> "$list"
-    fi
-    echo "reexport: power $power/$powers done" >&2
-  done
+  fi
+
+  if (( ! fused )); then
+    for (( power = 1; power <= powers; power++ )); do
+      LOOP_DEPTH=$((LOOP_DEPTH + 1))
+      run_code "$code"
+      LOOP_DEPTH=$((LOOP_DEPTH - 1))
+      require_timeline reexport "$key"
+      trim_end "$key" "$duration"
+      if [[ "${MEDIA_KIND[$key]}" != audio ]]; then
+        for (( i = 1; i <= MEDIA_FRAME_COUNT[$key]; i++ )); do
+          total=$((total + 1))
+          fast_copy "$(printf '%s/frame_%06d.png' "${MEDIA_FRAMES_DIR[$key]}" "$i")" "$(printf '%s/frame_%06d.png' "$all_frames" "$total")"
+        done
+      fi
+      if [[ -n "${MEDIA_AUDIO[$key]:-}" ]]; then
+        local audio_source="${MEDIA_AUDIO[$key]}" audio_absolute
+        [[ -s "$audio_source" ]] || { echo "Error: reexport audio snapshot is missing for power $power." >&2; exit 1; }
+        audio_absolute="$(cd "$(dirname "$audio_source")" && pwd)/$(basename "$audio_source")"
+        # Audio files are immutable snapshots in TMP_DIR, so a symlink avoids a full WAV copy.
+        ln -s -- "$audio_absolute" "$work/part_$power.wav"
+        echo "file 'part_$power.wav'" >> "$list"
+      fi
+      echo "reexport: power $power/$powers done" >&2
+    done
+  fi
 
   if [[ "${MEDIA_KIND[$key]}" != audio ]]; then
     set_frames "$key" "$all_frames" "$total"
@@ -3891,6 +4026,49 @@ run_line() {
   esac
 }
 
+# If a loaded video is immediately trimmed by the next top-level command
+# (reexport or setframecount), only extract the frames that command can keep.
+collect_load_hints() {
+  local text="$1" line pending="" cmd key limit seen
+  local -A load_count=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    tokenize_command_line "$line" || { pending=""; continue; }
+    (( ${#PARSED_ARGS[@]} > 0 )) || continue
+    cmd="${PARSED_ARGS[0],,}"
+    if [[ "$cmd" == load ]]; then
+      pending="${PARSED_ARGS[2]:-}"
+      [[ -z "$pending" ]] || load_count["$pending"]=$(( ${load_count["$pending"]:-0} + 1 ))
+      continue
+    fi
+    [[ -n "$pending" ]] || continue
+    key="${PARSED_ARGS[1]:-}"
+    if [[ "$key" == "$pending" ]]; then
+      case "$cmd" in
+        reexport)
+          limit="${PARSED_ARGS[3]:-}"
+          if [[ "$limit" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] && LC_ALL=C awk -v d="$limit" 'BEGIN { exit !(d > 0) }'; then
+            LOAD_TRIM_SECONDS["$pending"]="$limit"
+          fi ;;
+        setframecount)
+          limit="${PARSED_ARGS[2]:-}"
+          if [[ "$limit" =~ ^[1-9][0-9]{0,4}$ ]]; then
+            LOAD_TRIM_FRAMES["$pending"]="$limit"
+          fi ;;
+      esac
+    fi
+    pending=""
+  done <<< "$text"
+  for seen in "${!load_count[@]}"; do
+    if (( ${load_count["$seen"]:-0} > 1 )); then
+      unset 'LOAD_TRIM_SECONDS[$seen]' 'LOAD_TRIM_FRAMES[$seen]'
+    fi
+  done
+}
+
 main() {
   local input="${1:?Usage: mediascript.sh <commands-string-or-file.txt>}"
   local script_text=""
@@ -3901,6 +4079,7 @@ main() {
   script_text="${script_text%"${script_text##*[![:space:]]}"}"
   if [[ "$script_text" == "{mediascript:"*"}" ]]; then script_text="${script_text:13:${#script_text}-14}"; fi
   script_text="$(expand_jsonify "$script_text")"
+  collect_load_hints "$script_text"
   while IFS= read -r line || [[ -n "$line" ]]; do run_line "$line"; done <<< "$script_text"
 }
 

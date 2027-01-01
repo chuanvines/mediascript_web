@@ -16,8 +16,11 @@
 //   op lines:
 //     ff\t<outW>\t<outH>\t<ffmpeg filter fragment>
 //     vw\t<xs>\t<xf>\t<xi>\t<xp>\t<ys>\t<yf>\t<yi>\t<yp>
+//     im\t<amount>            (ImageMagick -implode amount; negative explodes)
+//     snap                    (emit the current frame as a joined-reexport snapshot)
 
 import fs from 'node:fs'
+import zlib from 'node:zlib'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { Transform } from 'node:stream'
@@ -138,8 +141,102 @@ function makeWaveKernel(W, H, fps, params) {
   return makeWave2D(W, H, fps, [xs, xf, xi, xp, ys, yf, yi, yp])
 }
 
-class WaveTransform extends Transform {
-  constructor(W, H, fps, paramLists) {
+// ImageMagick's -implode/-explode radial mapping, sampled bilinearly with clamped
+// edges. The coordinate map only depends on the image size and amount, so it is
+// cached and reused across frames and reexport passes. Pixels outside the radial
+// region are copied verbatim; only affected pixels carry precomputed tap offsets.
+const implodeCoordinateCache = new Map()
+
+function implodeCoordinates(W, H, amount) {
+  const cacheKey = `${W}x${H}:${amount}`
+  const cached = implodeCoordinateCache.get(cacheKey)
+  if (cached) return cached
+  if (implodeCoordinateCache.size >= 4) implodeCoordinateCache.clear()
+
+  const cx = 0.5 * W, cy = 0.5 * H
+  let sx = 1, sy = 1, radius = cx
+  if (W > H) sy = W / H
+  else if (W < H) { sx = H / W; radius = cy }
+  const r2 = radius * radius, stride = W * 4
+
+  let count = 0
+  for (let y = 0; y < H; y++) {
+    const dy = sy * (y - cy)
+    for (let x = 0; x < W; x++) {
+      const dx = sx * (x - cx)
+      if (dx * dx + dy * dy < r2) count++
+    }
+  }
+
+  const outOff = new Int32Array(count)
+  const taps = new Int32Array(count * 4)
+  const fracX = new Float64Array(count)
+  const fracY = new Float64Array(count)
+  let k = 0
+  for (let y = 0; y < H; y++) {
+    const dy = sy * (y - cy)
+    for (let x = 0; x < W; x++) {
+      const dx = sx * (x - cx)
+      const dist = dx * dx + dy * dy
+      if (dist >= r2) continue
+      let factor = 1
+      if (dist > 0) {
+        const s = Math.sin((Math.PI * Math.sqrt(dist)) / radius / 2)
+        if (amount === -1) factor = s
+        else if (amount === 1) factor = 1 / s
+        else factor = Math.pow(s, -amount)
+      }
+      const ox = Math.fround(factor * dx / sx + cx)
+      const oy = Math.fround(factor * dy / sy + cy)
+      let x0 = Math.floor(ox); if (x0 < 0) x0 = 0; else if (x0 > W - 1) x0 = W - 1
+      let y0 = Math.floor(oy); if (y0 < 0) y0 = 0; else if (y0 > H - 1) y0 = H - 1
+      const x1 = x0 < W - 1 ? x0 + 1 : x0
+      const y1 = y0 < H - 1 ? y0 + 1 : y0
+      let fx = ox - x0; if (fx < 0) fx = 0; else if (fx > 1) fx = 1
+      let fy = oy - y0; if (fy < 0) fy = 0; else if (fy > 1) fy = 1
+      const r0 = y0 * stride, r1 = y1 * stride
+      outOff[k] = (y * W + x) << 2
+      taps[k * 4] = r0 + (x0 << 2)
+      taps[k * 4 + 1] = r0 + (x1 << 2)
+      taps[k * 4 + 2] = r1 + (x0 << 2)
+      taps[k * 4 + 3] = r1 + (x1 << 2)
+      fracX[k] = fx
+      fracY[k] = fy
+      k++
+    }
+  }
+  const plan = { count, outOff, taps, fracX, fracY }
+  implodeCoordinateCache.set(cacheKey, plan)
+  return plan
+}
+
+function makeImplodeKernel(W, H, amount) {
+  const plan = implodeCoordinates(W, H, amount)
+  const { count, outOff, taps, fracX, fracY } = plan
+  return function applyImplode(src, dst) {
+    dst.set(src)
+    for (let k = 0; k < count; k++) {
+      const o = outOff[k]
+      const fx = fracX[k], fy = fracY[k]
+      const a = 1 - fx, b = 1 - fy
+      const w00 = a * b, w10 = fx * b, w01 = a * fy, w11 = fx * fy
+      const p00 = taps[k * 4], p10 = taps[k * 4 + 1], p01 = taps[k * 4 + 2], p11 = taps[k * 4 + 3]
+      dst[o] = Math.round(src[p00] * w00 + src[p10] * w10 + src[p01] * w01 + src[p11] * w11)
+      dst[o + 1] = Math.round(src[p00 + 1] * w00 + src[p10 + 1] * w10 + src[p01 + 1] * w01 + src[p11 + 1] * w11)
+      dst[o + 2] = Math.round(src[p00 + 2] * w00 + src[p10 + 2] * w10 + src[p01 + 2] * w01 + src[p11 + 2] * w11)
+      dst[o + 3] = Math.round(src[p00 + 3] * w00 + src[p10 + 3] * w10 + src[p01 + 3] * w01 + src[p11 + 3] * w11)
+    }
+  }
+}
+
+function makeKernel(W, H, fps, op) {
+  if (op.kind === 'vw') return makeWaveKernel(W, H, fps, op.params)
+  if (op.kind === 'im') return makeImplodeKernel(W, H, op.amount)
+  return null
+}
+
+class KernelTransform extends Transform {
+  constructor(W, H, kernels) {
     super()
     this.W = W
     this.H = H
@@ -149,11 +246,7 @@ class WaveTransform extends Transform {
     this.bufA = Buffer.allocUnsafe(this.frameBytes)
     this.bufB = Buffer.allocUnsafe(this.frameBytes)
     this.n = 0
-    this.kernels = []
-    for (const p of paramLists) {
-      const k = makeWaveKernel(W, H, fps, p)
-      if (k) this.kernels.push(k)
-    }
+    this.kernels = kernels
   }
 
   _transform(chunk, _enc, cb) {
@@ -224,13 +317,29 @@ function parseSpec(specPath) {
       }
       if (params[2] === 0 && params[6] === 0) continue // identity displacement
       const last = segments[segments.length - 1]
-      if (last && last.type === 'vw') last.stages.push(params)
-      else segments.push({ type: 'vw', stages: [params] })
+      if (last && last.type === 'js') last.ops.push({ kind: 'vw', params })
+      else segments.push({ type: 'js', ops: [{ kind: 'vw', params }] })
+    } else if (cols[0] === 'im') {
+      const amount = Number(cols[1])
+      if (!Number.isFinite(amount)) throw new Error('Invalid implode amount in spec')
+      if (amount === 0) continue
+      const last = segments[segments.length - 1]
+      if (last && last.type === 'js') last.ops.push({ kind: 'im', amount })
+      else segments.push({ type: 'js', ops: [{ kind: 'im', amount }] })
+    } else if (cols[0] === 'snap') {
+      segments.push({ type: 'snap' })
     }
   }
 
   let curW = startW, curH = startH
   for (const seg of segments) {
+    if (seg.type === 'snap') {
+      seg.inW = curW
+      seg.inH = curH
+      seg.outW = curW
+      seg.outH = curH
+      continue
+    }
     seg.inW = curW
     seg.inH = curH
     if (seg.type === 'ff') {
@@ -309,6 +418,133 @@ async function feedFrames(inDir, count, stdin, consume) {
   stdin.end()
 }
 
+const PNG_CRC_TABLE = (() => {
+  const table = new Uint32Array(256)
+  for (let n = 0; n < 256; n++) {
+    let c = n
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+    table[n] = c >>> 0
+  }
+  return table
+})()
+
+function pngCrc32(buf) {
+  let c = 0xffffffff
+  for (let i = 0; i < buf.length; i++) c = PNG_CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8)
+  return (c ^ 0xffffffff) >>> 0
+}
+
+function pngChunk(type, data) {
+  const out = Buffer.allocUnsafe(12 + data.length)
+  out.writeUInt32BE(data.length, 0)
+  out.write(type, 4, 'ascii')
+  data.copy(out, 8)
+  out.writeUInt32BE(pngCrc32(out.subarray(4, 8 + data.length)), 8 + data.length)
+  return out
+}
+
+// Minimal RGBA PNG encoder (Sub filter) so snapshots can be emitted in any filename
+// order directly from the frame buffers without another FFmpeg round-trip.
+function encodePngRgba(src, W, H) {
+  const stride = W * 4
+  const raw = Buffer.allocUnsafe((stride + 1) * H)
+  for (let y = 0; y < H; y++) {
+    const ro = y * (stride + 1), ri = y * stride
+    raw[ro] = 1
+    for (let i = 0; i < stride; i++) {
+      const left = i >= 4 ? src[ri + i - 4] : 0
+      raw[ro + 1 + i] = (src[ri + i] - left) & 0xff
+    }
+  }
+  const ihdr = Buffer.allocUnsafe(13)
+  ihdr.writeUInt32BE(W, 0)
+  ihdr.writeUInt32BE(H, 4)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  ihdr[10] = 0
+  ihdr[11] = 0
+  ihdr[12] = 0
+  const idat = zlib.deflateSync(raw, { level: 1 })
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', idat),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ])
+}
+
+// Runs a spec that contains `snap` markers: every frame is pushed through all JS
+// ops (vegaswave / implode) and each `snap` writes the current frame directly to the
+// joined output numbering (snapshotIndex * count + frameNumber). This lets reexport
+// fuse all its passes into one decode/encode cycle.
+async function runSnapshotPipeline({ inDir, outDir, fps, count, startW, startH, segments, consume }) {
+  const fpsStr = String(fps)
+  const frameBytes = startW * startH * 4
+  const steps = []
+  let snapIndex = 0
+  for (const seg of segments) {
+    if (seg.type === 'snap') {
+      steps.push({ kind: 'snap', index: snapIndex++ })
+    } else if (seg.type === 'js') {
+      if (seg.inW !== startW || seg.inH !== startH || seg.outW !== startW || seg.outH !== startH) {
+        throw new Error('Snapshot pipeline does not support size-changing ops')
+      }
+      const kernels = seg.ops.map((op) => makeKernel(seg.inW, seg.inH, fps, op)).filter(Boolean)
+      steps.push({ kind: 'js', kernels })
+    } else {
+      throw new Error('Snapshot pipeline only supports frame ops')
+    }
+  }
+  if (snapIndex === 0) throw new Error('Snapshot pipeline has no snap markers')
+
+  const input = runProcess([
+    '-nostdin', '-hide_banner', '-loglevel', 'error',
+    ...pngInputArgs(fpsStr),
+    '-vf', 'format=rgba', '-fps_mode', 'passthrough',
+    '-f', 'rawvideo', '-pix_fmt', 'rgba', 'pipe:1',
+  ], ['pipe', 'pipe', 'pipe'])
+  input.proc.stdin.on('error', () => {})
+  const feeding = feedFrames(inDir, count, input.proc.stdin, consume)
+  let feedError = null
+  feeding.catch((err) => { feedError = err })
+  const closed = new Promise((resolve) => input.proc.on('close', (code) => resolve(code)))
+
+  const acc = Buffer.allocUnsafe(frameBytes)
+  const bufA = Buffer.allocUnsafe(frameBytes)
+  let accLen = 0
+  let frameIdx = 0
+  for await (const chunk of input.proc.stdout) {
+    let off = 0
+    while (off < chunk.length) {
+      const take = Math.min(frameBytes - accLen, chunk.length - off)
+      chunk.copy(acc, accLen, off, off + take)
+      accLen += take
+      off += take
+      if (accLen !== frameBytes) continue
+      let cur = acc, next = bufA
+      for (const step of steps) {
+        if (step.kind === 'js') {
+          for (const kernel of step.kernels) {
+            kernel(cur, next, frameIdx)
+            const tmp = cur
+            cur = next
+            next = tmp
+          }
+        } else {
+          const number = step.index * count + frameIdx + 1
+          fs.writeFileSync(path.join(outDir, frameName(number)), encodePngRgba(cur, startW, startH))
+        }
+      }
+      frameIdx++
+      accLen = 0
+    }
+  }
+  const code = await closed
+  if (code !== 0) throw new Error(`ffmpeg failed (${code}): ${input.getStderr().trim()}`)
+  if (feedError) throw feedError
+  if (frameIdx !== count) throw new Error(`Snapshot pipeline got ${frameIdx} frames, expected ${count}`)
+}
+
 async function main() {
   const specPath = process.argv[2]
   if (!specPath) throw new Error('Usage: vegaswave.mjs <spec-file>')
@@ -332,6 +568,10 @@ async function main() {
   let feeding = null
 
   try {
+    if (segments.some((seg) => seg.type === 'snap')) {
+      await runSnapshotPipeline({ inDir, outDir, fps, count, startW, startH, segments, consume })
+      return
+    }
     // Pure FFmpeg chain: a single process straight from PNG sequence to PNG sequence.
     if (segments.length === 1 && segments[0].type === 'ff') {
       const seg = segments[0]
@@ -378,8 +618,9 @@ async function main() {
     let stream = input.proc.stdout
 
     for (const seg of rest) {
-      if (seg.type === 'vw') {
-        const wt = new WaveTransform(seg.inW, seg.inH, fps, seg.stages)
+      if (seg.type === 'js') {
+        const kernels = seg.ops.map((op) => makeKernel(seg.inW, seg.inH, fps, op)).filter(Boolean)
+        const wt = new KernelTransform(seg.inW, seg.inH, kernels)
         transforms.push(wt)
         stream = stream.pipe(wt)
       } else {

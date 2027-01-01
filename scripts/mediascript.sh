@@ -590,6 +590,30 @@ queue_pp() {
   fi
 }
 
+queue_inv() {
+  local key="$1"
+  local line=$'inv'
+  if [[ -z "${MEDIA_DEFERRED[$key]:-}" ]]; then
+    MEDIA_DEFERRED_W["$key"]="${MEDIA_W[$key]}"
+    MEDIA_DEFERRED_H["$key"]="${MEDIA_H[$key]}"
+    MEDIA_DEFERRED["$key"]="$line"
+  else
+    MEDIA_DEFERRED["$key"]+=$'\n'"$line"
+  fi
+}
+
+queue_hsv() {
+  local key="$1" hue="$2" sat="$3" val="$4"
+  local line=$'hsv\t'"${hue}"$'\t'"${sat}"$'\t'"${val}"
+  if [[ -z "${MEDIA_DEFERRED[$key]:-}" ]]; then
+    MEDIA_DEFERRED_W["$key"]="${MEDIA_W[$key]}"
+    MEDIA_DEFERRED_H["$key"]="${MEDIA_H[$key]}"
+    MEDIA_DEFERRED["$key"]="$line"
+  else
+    MEDIA_DEFERRED["$key"]+=$'\n'"$line"
+  fi
+}
+
 # Apply queued deferred ops for $1 to real PNG frames in one streamed pipeline.
 materialize_deferred() {
   local key="$1"
@@ -646,7 +670,7 @@ flush_all_deferred() {
 
 is_deferrable_cmd() {
   case "$1" in
-    haah|mirrorleft|waaw|mirrorright|woow|mirrortop|hooh|mirrorbottom|swaprgba|hueshiftccs|flop|flip|invert|vegaswave|explode|implode|pinchpunch)
+    haah|mirrorleft|waaw|mirrorright|woow|mirrortop|hooh|mirrorbottom|swaprgba|hueshiftccs|hueshifthsv|flop|flip|invert|vegaswave|explode|implode|pinchpunch)
       return 0 ;;
     *) return 1 ;;
   esac
@@ -2116,6 +2140,11 @@ cmd_hueshifthsv() {
   sat_pct="$(strip_param_prefix "${3:-0}")"
   val_pct="$(strip_param_prefix "${4:-0}")"
 
+  if defer_ready "$key"; then
+    queue_hsv "$key" "$hue_deg" "$sat_pct" "$val_pct"
+    return 0
+  fi
+  materialize_deferred "$key"
   local mod_b mod_s mod_h
   mod_b=$(LC_ALL=C awk "BEGIN { printf \"%.4f\", 100 + ${val_pct} }")
   mod_s=$(LC_ALL=C awk "BEGIN { printf \"%.4f\", 100 + ${sat_pct} }")
@@ -2980,7 +3009,7 @@ cmd_reexport() {
   # joined output; audio passes run concurrently with the frame pipeline.
   local fused=0 audio_code="" frame_code=""
   if (( DEFER_AVAILABLE )) && [[ "${MEDIA_KIND[$key]}" == video || "${MEDIA_KIND[$key]}" == gif ]]; then
-    local fast=1 has_frame=0 line_code line_cmd
+    local fast=1 has_frame=0 line_code line_cmd audio_tmp="" rebuilt arg ai q
     while IFS= read -r line_code || [[ -n "$line_code" ]]; do
       line_code="${line_code%$'\r'}"
       line_code="${line_code#"${line_code%%[![:space:]]*}"}"
@@ -2989,17 +3018,48 @@ cmd_reexport() {
       tokenize_command_line "$line_code" || { fast=0; break; }
       line_cmd="${PARSED_ARGS[0],,}"
       case "$line_cmd" in
-        explode|implode|vegaswave|pinchpunch)
+        explode|implode|vegaswave|pinchpunch|invert|hueshifthsv)
           [[ "${PARSED_ARGS[1]:-}" == "$key" ]] || { fast=0; break; }
           frame_code+="$line_code"$'\n'
           has_frame=1 ;;
         multipitch)
-          [[ "${PARSED_ARGS[1]:-}" == "$key" ]] || { fast=0; break; }
-          audio_code+="$line_code"$'\n' ;;
+          if [[ "${PARSED_ARGS[1]:-}" == "$key" ]]; then
+            audio_code+="$line_code"$'\n'
+          elif [[ -n "$audio_tmp" && "${PARSED_ARGS[1]:-}" == "$audio_tmp" ]]; then
+            rebuilt="${PARSED_ARGS[0]}"
+            for (( ai = 1; ai < ${#PARSED_ARGS[@]}; ai++ )); do
+              arg="${PARSED_ARGS[ai]}"
+              (( ai == 1 )) && arg="$key"
+              printf -v q '%q' "$arg"
+              rebuilt+=" $q"
+            done
+            audio_code+="$rebuilt"$'\n'
+          else
+            fast=0; break
+          fi ;;
+        copy|clone)
+          if (( ${#PARSED_ARGS[@]} == 3 )) && [[ "${PARSED_ARGS[1]:-}" == "$key" && -n "${PARSED_ARGS[2]:-}" && "${PARSED_ARGS[2]}" != "$key" && -z "$audio_tmp" ]]; then
+            audio_tmp="${PARSED_ARGS[2]}"
+          else
+            fast=0; break
+          fi ;;
+        convert)
+          if (( ${#PARSED_ARGS[@]} == 3 )) && [[ -n "$audio_tmp" && "${PARSED_ARGS[1]:-}" == "$audio_tmp" && "${PARSED_ARGS[2],,}" == "audio/wav" ]]; then
+            :
+          else
+            fast=0; break
+          fi ;;
+        audioputreplace)
+          if (( ${#PARSED_ARGS[@]} >= 3 && ${#PARSED_ARGS[@]} <= 5 )) && [[ -n "$audio_tmp" && "${PARSED_ARGS[1]:-}" == "$key" && "${PARSED_ARGS[2]:-}" == "$audio_tmp" ]]; then
+            audio_tmp=""
+          else
+            fast=0; break
+          fi ;;
         *) fast=0; break ;;
       esac
     done <<< "$code"
     (( has_frame )) || fast=0
+    [[ -z "$audio_tmp" ]] || fast=0
     [[ -n "${MEDIA_DEFERRED[$key]:-}" ]] && fast=0
     if (( fast )); then
       fused=1
@@ -3239,9 +3299,10 @@ cmd_tvsimulator() {
 cmd_invert() {
   local key="${1:?invert requires MEDIA_KEY}"
   if defer_ready "$key"; then
-    queue_ff "$key" "lutrgb=r='255-val':g='255-val':b='255-val'" "${MEDIA_W[$key]}" "${MEDIA_H[$key]}"
+    queue_inv "$key"
     return 0
   fi
+  materialize_deferred "$key"
   apply_im_effect "$key" -alpha set -channel RGB -negate +channel
 }
 

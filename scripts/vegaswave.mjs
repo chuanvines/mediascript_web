@@ -17,6 +17,8 @@
 //     ff\t<outW>\t<outH>\t<ffmpeg filter fragment>
 //     vw\t<xs>\t<xf>\t<xi>\t<xp>\t<ys>\t<yf>\t<yi>\t<yp>
 //     im\t<amount>            (ImageMagick -implode amount; negative explodes)
+//     inv                     (invert RGB channels, keeping alpha)
+//     hsv\t<hue>\t<sat>\t<val>  (ImageMagick -modulate hue/degrees, saturation%, value%)
 //     snap                    (emit the current frame as a joined-reexport snapshot)
 
 import fs from 'node:fs'
@@ -388,10 +390,72 @@ function makePinchKernel(W, H, params) {
   }
 }
 
+function makeInvertKernel() {
+  return function applyInvert(src, dst) {
+    for (let i = 0; i < src.length; i += 4) {
+      dst[i] = 255 - src[i]
+      dst[i + 1] = 255 - src[i + 1]
+      dst[i + 2] = 255 - src[i + 2]
+      dst[i + 3] = src[i + 3]
+    }
+  }
+}
+
+function hueToRgb(p, q, t) {
+  if (t < 0) t += 1
+  if (t > 1) t -= 1
+  if (t < 1 / 6) return p + (q - p) * 6 * t
+  if (t < 1 / 2) return q
+  if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6
+  return p
+}
+
+function makeHsvKernel(hueDeg, satPct, valPct) {
+  const hShift = hueDeg / 360
+  const sMul = (100 + satPct) / 100
+  const lMul = (100 + valPct) / 100
+  return function applyHsv(src, dst) {
+    for (let i = 0; i < src.length; i += 4) {
+      const r = src[i] / 255, g = src[i + 1] / 255, b = src[i + 2] / 255
+      const max = Math.max(r, g, b), min = Math.min(r, g, b)
+      let h = 0, s = 0
+      let l = (max + min) / 2
+      if (max !== min) {
+        const d = max - min
+        s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
+        if (max === r) h = (g - b) / d + (g < b ? 6 : 0)
+        else if (max === g) h = (b - r) / d + 2
+        else h = (r - g) / d + 4
+        h /= 6
+      }
+      h += hShift
+      h -= Math.floor(h)
+      s *= sMul
+      l *= lMul
+      let rr, gg, bb
+      if (s === 0) {
+        rr = gg = bb = l
+      } else {
+        const q = l < 0.5 ? l * (1 + s) : l + s - l * s
+        const p = 2 * l - q
+        rr = hueToRgb(p, q, h + 1 / 3)
+        gg = hueToRgb(p, q, h)
+        bb = hueToRgb(p, q, h - 1 / 3)
+      }
+      dst[i] = Math.max(0, Math.min(255, Math.round(rr * 255)))
+      dst[i + 1] = Math.max(0, Math.min(255, Math.round(gg * 255)))
+      dst[i + 2] = Math.max(0, Math.min(255, Math.round(bb * 255)))
+      dst[i + 3] = src[i + 3]
+    }
+  }
+}
+
 function makeKernel(W, H, fps, op) {
   if (op.kind === 'vw') return makeWaveKernel(W, H, fps, op.params)
   if (op.kind === 'im') return makeImplodeKernel(W, H, op.amount)
   if (op.kind === 'pp') return makePinchKernel(W, H, op.params)
+  if (op.kind === 'inv') return makeInvertKernel()
+  if (op.kind === 'hsv') return makeHsvKernel(...op.params)
   return null
 }
 
@@ -497,6 +561,19 @@ function parseSpec(specPath) {
       const last = segments[segments.length - 1]
       if (last && last.type === 'js') last.ops.push({ kind: 'pp', params })
       else segments.push({ type: 'js', ops: [{ kind: 'pp', params }] })
+    } else if (cols[0] === 'inv') {
+      const last = segments[segments.length - 1]
+      if (last && last.type === 'js') last.ops.push({ kind: 'inv' })
+      else segments.push({ type: 'js', ops: [{ kind: 'inv' }] })
+    } else if (cols[0] === 'hsv') {
+      const params = cols.slice(1, 4).map(Number)
+      if (params.length !== 3 || params.some((v) => !Number.isFinite(v))) {
+        throw new Error('Invalid hsv parameters in spec')
+      }
+      if (params[0] === 0 && params[1] === 0 && params[2] === 0) continue
+      const last = segments[segments.length - 1]
+      if (last && last.type === 'js') last.ops.push({ kind: 'hsv', params })
+      else segments.push({ type: 'js', ops: [{ kind: 'hsv', params }] })
     } else if (cols[0] === 'snap') {
       segments.push({ type: 'snap' })
     }

@@ -1952,6 +1952,18 @@ cmd_swirl() {
   apply_im_effect "$key" -swirl "$strength"
 }
 
+# rain MEDIA_KEY: ImageMagick colorspace transform "-colorspace srgb -set colorspace hsv -colorspace rgb".
+cmd_rain() {
+  local key="${1:?rain requires MEDIA_KEY}"
+  apply_im_effect "$key" -colorspace srgb -set colorspace hsv -colorspace rgb
+}
+
+# derain MEDIA_KEY: ImageMagick colorspace transform "-colorspace srgb -set colorspace rgb -colorspace hsv -set colorspace rgb".
+cmd_derain() {
+  local key="${1:?derain requires MEDIA_KEY}"
+  apply_im_effect "$key" -colorspace srgb -set colorspace rgb -colorspace hsv -set colorspace rgb
+}
+
 # Process one Light Rays frame. The caller owns the destination path.
 lightrays_process_frame() {
   local bin="$1" frame="$2" dest="$3" width="$4" height="$5"
@@ -3994,6 +4006,8 @@ run_line() {
     magik|magick) cmd_magik "${rest[@]}" ;;
     magikanimated) cmd_magikanimated "${rest[@]}" ;;
     swirl)       cmd_swirl "${rest[@]}" ;;
+    rain)        cmd_rain "${rest[@]}" ;;
+    derain)      cmd_derain "${rest[@]}" ;;
     hueshifthsv) cmd_hueshifthsv "${rest[@]}" ;;
     hueshifthsvffmpeg) cmd_hueshifthsvffmpeg "${rest[@]}" ;;
     hueshiftccs) cmd_hueshiftccs "${rest[@]}" ;;

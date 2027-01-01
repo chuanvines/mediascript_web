@@ -34,6 +34,8 @@ COPY --from=builder --chown=app:app /app/.next/standalone ./
 COPY --from=builder --chown=app:app /app/.next/static ./.next/static
 COPY --from=builder --chown=app:app /app/public ./public
 COPY --from=builder --chown=app:app /app/scripts ./scripts
+# Bundled pitch-shifter binaries must stay executable inside the image.
+RUN chmod +x /app/scripts/mediascript.sh /app/scripts/multipitch /app/scripts/elastiquething
 
 USER app
 EXPOSE 3000

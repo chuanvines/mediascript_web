@@ -5,7 +5,12 @@ const nextConfig = {
     ignoreBuildErrors: true,
   },
   outputFileTracingIncludes: {
-    '/[...code]': ['./scripts/mediascript.sh'],
+    '/[...code]': [
+      './scripts/mediascript.sh',
+      './scripts/vegaswave.mjs',
+      './scripts/multipitch',
+      './scripts/elastiquething',
+    ],
   },
   images: {
     unoptimized: true,

@@ -8,6 +8,7 @@ const nextConfig = {
     '/[...code]': [
       './scripts/mediascript.sh',
       './scripts/vegaswave.mjs',
+      './scripts/vegrender.mjs',
       './scripts/multipitch',
       './scripts/elastiquething',
     ],

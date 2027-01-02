@@ -22,7 +22,7 @@ export function findLoadUrls(script: string) {
   const urls = new Set<string>()
   for (const line of script.split("\n")) {
     const [command, source] = line.trim().split(/\s+/)
-    if (command === "load" && source && /^https?:\/\//i.test(source)) urls.add(source)
+    if ((command === "load" || command === "loadveg") && source && /^https?:\/\//i.test(source)) urls.add(source)
   }
   return [...urls].slice(0, MAX_URLS_PER_SCRIPT)
 }

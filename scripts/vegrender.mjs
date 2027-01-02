@@ -198,12 +198,12 @@ for (const m of media) {
   if (!mw || !mh) fail("could not read the media's picture")
   let scale = Math.min(1, W / mw, H / mh)
   const rate = m.fps || fps
-  // Keep the decoded frames under about 600 MB.
-  scale *= Math.min(1, Math.sqrt(6e8 / (Math.min(need, 600) * rate * mw * mh * scale * scale * 3)))
+  // Keep the decoded frames of all media together under about 250 MB.
+  scale *= Math.min(1, Math.sqrt(2.5e8 / media.length / (Math.min(need, 600) * rate * mw * mh * scale * scale * 3)))
   m.w = Math.max(2, Math.round(mw * scale)); m.h = Math.max(2, Math.round(mh * scale))
   m.rate = rate
   const input = pattern ? ["-framerate", String(rate), "-start_number", "1", "-i", m.video] : ["-i", m.video]
-  m.frames = ffmpeg([...input, "-t", String(need), "-vf", `scale=${m.w}:${m.h}`, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], 7e8)
+  m.frames = ffmpeg([...input, "-t", String(need), "-vf", `scale=${m.w}:${m.h}`, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], 3e8)
   m.count = Math.floor(m.frames.length / (m.w * m.h * 3))
   if (!m.count) fail("no frames in the media")
 }
@@ -212,39 +212,46 @@ for (const m of media) {
 const SR = 48000
 const total = Math.ceil(duration * SR)
 const mix = new Float32Array(total * 2)
-const variants = new Map()
-function variant(m, semis, rate) {
-  const key = `${m.audio}|${semis.toFixed(3)}|${rate.toFixed(6)}`
-  if (!variants.has(key)) {
-    const p = 2 ** (semis / 12)
-    let tempo = rate / p
-    const filters = [`aresample=${SR}`]
-    if (Math.abs(p - 1) > 1e-4) filters.push(`asetrate=${Math.round(SR * p)}`, `aresample=${SR}`)
-    else tempo = rate
-    while (tempo < 0.5) { filters.push("atempo=0.5"); tempo /= 0.5 }
-    while (tempo > 100) { filters.push("atempo=100"); tempo /= 100 }
-    if (Math.abs(tempo - 1) > 1e-4) filters.push(`atempo=${tempo}`)
-    const raw = ffmpeg(["-i", m.audio, "-map", "0:a:0", "-t", "600", "-af", filters.join(","), "-ac", "2", "-f", "f32le", "-"])
-    variants.set(key, new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.length - (raw.length % 8))))
-  }
-  return variants.get(key)
-}
-let sounds = 0
+// Events that share a pitch and speed share one converted copy of the sound. Only as much of it as
+// they play is converted, and only one copy is held at a time: long media would fill the memory.
+const groups = new Map()
 for (const e of clips) {
   if (!e.audio || !e.media.audio || e.start >= duration) continue
-  const src = variant(e.media, e.semis, e.rate)
-  const frames = src.length / 2
+  const key = `${media.indexOf(e.media)}|${e.semis.toFixed(3)}|${e.rate.toFixed(6)}`
+  if (!groups.has(key)) groups.set(key, [])
+  groups.get(key).push(e)
+}
+function convert(path, semis, rate, seconds) {
+  const p = 2 ** (semis / 12)
+  let tempo = rate / p
+  const filters = [`aresample=${SR}`]
+  if (Math.abs(p - 1) > 1e-4) filters.push(`asetrate=${Math.round(SR * p)}`, `aresample=${SR}`)
+  else tempo = rate
+  while (tempo < 0.5) { filters.push("atempo=0.5"); tempo /= 0.5 }
+  while (tempo > 100) { filters.push("atempo=100"); tempo /= 100 }
+  if (Math.abs(tempo - 1) > 1e-4) filters.push(`atempo=${tempo}`)
+  const raw = ffmpeg(["-i", path, "-map", "0:a:0", "-af", filters.join(","), "-t", String(seconds), "-ac", "2", "-f", "s16le", "-"], 2.5e8)
+  return new Int16Array(raw.buffer, raw.byteOffset, (raw.length - (raw.length % 4)) / 2)
+}
+let sounds = 0
+for (const group of groups.values()) {
+  const { media: m, semis, rate } = group[0]
+  const seconds = Math.min(600, Math.max(...group.map((e) => e.offset / rate + (e.end - e.start))) + 0.1)
+  const src = convert(m.audio, semis, rate, seconds)
+  const frames = src.length / 2 // shorter than asked for when the media ends first, so it loops
   if (!frames) continue
-  sounds++
-  const from = Math.round(e.start * SR), n = Math.min(total - from, Math.round((e.end - e.start) * SR))
-  const off = Math.round((e.offset / e.rate) * SR)
-  // 2 ms edges keep cut points from clicking.
-  const fi = Math.max(96, e.fadeIn * SR), fo = Math.max(96, e.fadeOut * SR)
-  for (let i = 0; i < n; i++) {
-    const g = Math.min(1, i / fi, (n - i) / fo)
-    const s = ((off + i) % frames) * 2
-    mix[(from + i) * 2] += src[s] * g
-    mix[(from + i) * 2 + 1] += src[s + 1] * g
+  for (const e of group) {
+    sounds++
+    const from = Math.round(e.start * SR), n = Math.min(total - from, Math.round((e.end - e.start) * SR))
+    const off = Math.round((e.offset / e.rate) * SR)
+    // 2 ms edges keep cut points from clicking.
+    const fi = Math.max(96, e.fadeIn * SR), fo = Math.max(96, e.fadeOut * SR)
+    for (let i = 0; i < n; i++) {
+      const g = Math.min(1, i / fi, (n - i) / fo) / 32768
+      const k = ((off + i) % frames) * 2
+      mix[(from + i) * 2] += src[k] * g
+      mix[(from + i) * 2 + 1] += src[k + 1] * g
+    }
   }
 }
 for (let i = 0; i < mix.length; i++) mix[i] = mix[i] > 1 ? 1 : mix[i] < -1 ? -1 : mix[i]

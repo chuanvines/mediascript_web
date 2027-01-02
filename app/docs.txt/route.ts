@@ -41,6 +41,12 @@ ${origin}/${example}?log
 
 every rendered file also carries the same line in its X-Render-Log
 response header and in the server logs.
+
+async renders (for clients with short timeouts):
+requires BLOB_READ_WRITE_TOKEN to be configured.
+  ?async=1   starts the render in the background and returns 202 JSON immediately
+  ?status=1  checks job status (pending / ready / error / missing) as JSON
+once ready, fetch the base url (or the returned blob url) to download instantly.
 `
 
   return new Response(body, { headers: { "Content-Type": "text/plain; charset=utf-8" } })

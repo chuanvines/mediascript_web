@@ -40,6 +40,8 @@ set -euo pipefail
 #   function NAME CODE  /  call NAME ARGS...   ($1, $2... in CODE)
 #                                    # multi-line CODE goes in {jsonify:...}
 #   tvsimulator clip 0.75 1 false    # LINE_SYNC 0..1, DETAIL_ZOOM 1..8, VERTICAL
+#   loadveg URL VEG_KEY              # a Vegas Pro project (.veg), up to 32 MB, 4 per script
+#   vegrender clip p true            # MEDIA_KEY [MORE_KEYS...] VEG_KEY [CUTOFF]
 #   render clip mp3                  # audio: mp3 | aac | wav | ogg | flac
 #
 # Optional env vars:
@@ -107,6 +109,11 @@ declare -A LOAD_TRIM_FRAMES   # load hint: first following command only needs th
 declare -A LOAD_STREAM_VIDEO  # load hint: load -> streamable effects -> render (mp4/webm) skips PNG extraction
 declare -A MEDIA_STREAM_VIDEO # key has no extracted PNG frames; render streams source -> JS -> encoder
 DEFER_OP_SEQ=0
+
+VEGRENDER_HELPER="${MEDIASCRIPT_VEGRENDER_PATH:-$SCRIPT_DIR/vegrender.mjs}"
+declare -A VEG_PATH=()      # VEG_KEY -> downloaded project
+declare -A VEG_SOURCE=()    # VEG_KEY -> the link it was loaded from
+declare -A VEG_PENDING=()   # MEDIA_KEY -> vegrender result not yet unpacked into frames
 
 # ---------- Helpers ----------
 
@@ -1883,6 +1890,7 @@ cmd_load() {
   local key="${2:?load requires MEDIA_KEY}"
   local raw_path; raw_path="$(mktemp "$TMP_DIR/${key}_source.XXXXXX")"
   fetch_image_source "$url_or_path" "$raw_path"
+  unset 'VEG_PENDING[$key]'
   unset 'MEDIA_REPLACE[$key]' 'MEDIA_AUDIO[$key]' 'MEDIA_SOURCE[$key]' 'MEDIA_LAYER[$key]' 'MEDIA_TAG[$key]' 'MEDIA_REPEAT_COUNT[$key]' 'MEDIA_REPEAT_DURATION[$key]' \
     'MEDIA_DEFERRED[$key]' 'MEDIA_DEFERRED_W[$key]' 'MEDIA_DEFERRED_H[$key]' 'MEDIA_STREAM_VIDEO[$key]'
   if is_audio_only "$raw_path"; then
@@ -1990,6 +1998,80 @@ cmd_load() {
 EOF
   MEDIA_SVG["$key"]="$svg_path"
 }
+cmd_loadveg() {
+  local src="${1:?loadveg requires URL}" key="${2:?loadveg requires VEG_KEY}"
+  [[ "$key" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "Error: invalid VEG_KEY '$key'" >&2; exit 1; }
+  [[ "${VEG_SOURCE[$key]:-}" != "$src" ]] || return 0
+  [[ -n "${VEG_PATH[$key]+x}" ]] || (( ${#VEG_PATH[@]} < 4 )) || { echo "Error: at most 4 Vegas projects per script." >&2; exit 1; }
+  local path; path="$(mktemp "$TMP_DIR/veg.XXXXXX")"
+  fetch_image_source "$src" "$path"
+  (( $(wc -c < "$path") <= 32 * 1024 * 1024 )) || { echo "Error: the .veg file is larger than 32 MB." >&2; exit 1; }
+  [[ "$(head -c 4 "$path")" == riff ]] || { echo "Error: '$src' is not a Vegas project (.veg)." >&2; exit 1; }
+  VEG_PATH["$key"]="$path"; VEG_SOURCE["$key"]="$src"
+}
+
+# vegrender MEDIA_KEY [MORE_KEYS...] VEG_KEY [CUTOFF]: the result replaces the first MEDIA_KEY.
+cmd_vegrender() {
+  local -a args=("$@")
+  local cutoff=1 last
+  if (( ${#args[@]} > 2 )); then
+    last="${args[-1],,}"; last="${last#cutoff=}"
+    case "$last" in
+      true)  unset 'args[-1]' ;;
+      false) cutoff=0; unset 'args[-1]' ;;
+    esac
+  fi
+  (( ${#args[@]} >= 2 )) || { echo "Error: use vegrender MEDIA_KEY [MORE_KEYS...] VEG_KEY [CUTOFF]" >&2; exit 1; }
+  local veg="${args[-1]}"; unset 'args[-1]'
+  [[ -n "${VEG_PATH[$veg]+x}" ]] || { echo "Error: unknown VEG_KEY '$veg' (use loadveg first)" >&2; exit 1; }
+  command -v "$NODE_BIN" >/dev/null 2>&1 && [[ -f "$VEGRENDER_HELPER" ]] || { echo "Error: vegrender needs Node.js and vegrender.mjs." >&2; exit 1; }
+
+  local -a inputs=()
+  local key video fps audio
+  for key in "${args[@]}"; do
+    [[ -n "${MEDIA_SVG[$key]+x}" ]] || { echo "Error: unknown MEDIA_KEY '$key'" >&2; exit 1; }
+    video=-; fps=0; audio=-
+    case "${MEDIA_KIND[$key]:-image}" in
+      audio) audio="${MEDIA_SOURCE[$key]}" ;;
+      video|gif)
+        bake_timeline "$key"
+        video="${MEDIA_FRAMES_DIR[$key]}/frame_%06d.png"; fps="${MEDIA_FPS[$key]}"
+        audio="${MEDIA_AUDIO[$key]:-${MEDIA_SOURCE[$key]:-}}" ;;
+      *) video="${MEDIA_LAYER[$key]}" ;;
+    esac
+    [[ "$audio" == - ]] || { [[ -n "$audio" ]] && has_audio "$audio"; } || audio=-
+    inputs+=("$video" "$fps" "$audio")
+  done
+
+  local out; out="$(mktemp "$TMP_DIR/vegrender.XXXXXX.mp4")"
+  "$NODE_BIN" "$VEGRENDER_HELPER" "${VEG_PATH[$veg]}" "$out" "$cutoff" "${inputs[@]}"
+
+  key="${args[0]}"
+  unset 'MEDIA_REPLACE[$key]' 'MEDIA_AUDIO[$key]' 'MEDIA_LAYER[$key]' 'MEDIA_FRAMES_DIR[$key]' \
+    'MEDIA_REPEAT_COUNT[$key]' 'MEDIA_REPEAT_DURATION[$key]' 'MEDIA_STREAM_VIDEO[$key]'
+  # Kept as one mp4 until a command needs its frames, so a plain render is just a copy.
+  local dims; dims="$(probe_video_dimensions "$out")"
+  MEDIA_KIND["$key"]=video; MEDIA_SOURCE["$key"]="$out"; MEDIA_SVG["$key"]=pending
+  MEDIA_W["$key"]="${dims%% *}"; MEDIA_H["$key"]="${dims##* }"
+  VEG_PENDING["$key"]="$out"
+}
+
+# Unpack any pending vegrender result named by a command, except where render can copy it.
+unpack_vegrender() {
+  local cmd="$1"; shift
+  (( ${#VEG_PENDING[@]} )) || return 0
+  if [[ "$cmd" == render ]]; then
+    case "${2:-video}" in video/mp4|mp4|video) return 0 ;; esac
+  fi
+  [[ "$cmd" != load ]] || return 0
+  local arg path
+  for arg in "$@"; do
+    [[ "$arg" =~ ^[A-Za-z0-9_-]+$ && -n "${VEG_PENDING[$arg]+x}" ]] || continue
+    path="${VEG_PENDING[$arg]}"; unset 'VEG_PENDING[$arg]'
+    cmd_load "$path" "$arg"
+  done
+}
+
 cmd_create() {
   local key="${1:?create requires MEDIA_KEY}"
   local w="${2:?create requires WIDTH}"
@@ -2008,6 +2090,7 @@ cmd_create() {
   MEDIA_W["$key"]="$w"
   MEDIA_H["$key"]="$h"
   MEDIA_KIND["$key"]="image"
+  unset 'VEG_PENDING[$key]'
   unset 'MEDIA_REPLACE[$key]' 'MEDIA_AUDIO[$key]' 'MEDIA_SOURCE[$key]' \
     'MEDIA_DEFERRED[$key]' 'MEDIA_DEFERRED_W[$key]' 'MEDIA_DEFERRED_H[$key]' 'MEDIA_STREAM_VIDEO[$key]'
   write_solid_svg "$key" "$w" "$h" "$r" "$g" "$b" "$a"
@@ -3815,6 +3898,13 @@ cmd_render() {
   fi
   if [[ -n "$audio_ext" ]]; then render_audio "$key" "$audio_ext"; return 0; fi
 
+  if [[ -n "${VEG_PENDING[$key]+x}" ]]; then
+    local veg_out="${OUTPUT_DIR%/}/${key}.overlay.${RANDOM}.mp4"
+    cp "${VEG_PENDING[$key]}" "$veg_out"
+    echo "$veg_out"
+    return 0
+  fi
+
   if [[ "${MEDIA_KIND[$key]:-image}" == video || "${MEDIA_KIND[$key]:-image}" == gif ]]; then
     command -v ffmpeg >/dev/null 2>&1 || { echo "Error: ffmpeg is required to render animated media." >&2; exit 1; }
     local anim_ext anim_path frames fps count source
@@ -4477,9 +4567,10 @@ run_line() {
   [[ "${first,,}" == setframecount ]] || expand_arguments "${first,,}"
   local cmd="${PARSED_ARGS[0],,}"
   local -a rest=("${PARSED_ARGS[@]:1}")
+  unpack_vegrender "$cmd" "${rest[@]}"
   # Picture commands cannot work on audio-only media.
   case "$cmd" in
-    load|copy|clone|reverse|seesaw|audiopitch|audiodestroy|multipitch|convert|audioputreplace|audioputmix|audioputconcat|concat|concatmultiple|repeat|repeatduration|render|create) ;;
+    load|loadveg|vegrender|copy|clone|reverse|seesaw|audiopitch|audiodestroy|multipitch|convert|audioputreplace|audioputmix|audioputconcat|concat|concatmultiple|repeat|repeatduration|render|create) ;;
     *)
       local arg
       for arg in "${rest[@]:0:2}"; do
@@ -4501,6 +4592,8 @@ run_line() {
     audiodestroy) cmd_audiodestroy "${rest[@]}" ;;
     multipitch)  cmd_multipitch "${rest[@]}" ;;
     load)        cmd_load "${rest[@]}" ;;
+    loadveg)     cmd_loadveg "${rest[@]}" ;;
+    vegrender)   cmd_vegrender "${rest[@]}" ;;
     create)      cmd_create "${rest[@]}" ;;
     overlay)     cmd_overlay "${rest[@]}" ;;
     copy|clone)  cmd_copy "${rest[@]}" ;;
